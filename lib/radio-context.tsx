@@ -1,0 +1,323 @@
+import AsyncStorage from "@react-native-async-storage/async-storage";
+import * as Clipboard from "expo-clipboard";
+import * as Haptics from "expo-haptics";
+import * as Location from "expo-location";
+import * as SecureStore from "expo-secure-store";
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type PropsWithChildren } from "react";
+import { Linking, PermissionsAndroid, Platform } from "react-native";
+import { utf8ToBytes } from "@noble/hashes/utils";
+
+import { getNativeRadio } from "@/lib/vox-radio";
+import { PttStateMachine, type PttState } from "@/src/ptt/state-machine";
+import type { VoxRadioLocation, VoxRadioMessage } from "@/modules/vox-radio/src/VoxRadio.types";
+
+type ConnectionMode = "disconnected" | "native" | "demo";
+type RadioSettings = { alias: string; stationId: string; group: string; port: number; channel: number };
+type SharedLocation = { latitude: number; longitude: number; accuracyM: number | null; altitudeM: number | null; timestampMs: number };
+type ChatMessage = { id: string; senderId: string; senderName: string; text: string; timestampMs: number; local: boolean; location?: SharedLocation };
+
+const PREFS_KEY = "andirinvox.preferences.v1";
+const SECRET_KEY = "andirinvox.channel-secret.v1";
+const DEFAULT_GROUP = "239.255.42.1";
+const DEFAULT_PORT = 42190;
+const CHANNELS = [1, 2, 3, 4, 5, 6, 7, 8] as const;
+const makeStationId = () => `AV-${Math.random().toString(36).slice(2, 7).toUpperCase()}`;
+const DEFAULTS: RadioSettings = { alias: "Andırın İstasyonu", stationId: makeStationId(), group: DEFAULT_GROUP, port: DEFAULT_PORT, channel: 1 };
+
+function validPttState(value: string): value is PttState {
+  return value === "IDLE" || value === "TRANSMITTING" || value === "RECEIVING" || value === "CHANNEL_BUSY";
+}
+
+function newMessageId() {
+  return `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+}
+
+function normalizeLocation(event: VoxRadioLocation): SharedLocation {
+  return { latitude: event.latitude, longitude: event.longitude, accuracyM: event.accuracyM, altitudeM: event.altitudeM, timestampMs: event.timestampMs };
+}
+
+export function formatCoordinates(latitude: number, longitude: number) {
+  return `${latitude.toFixed(5)}, ${longitude.toFixed(5)}`;
+}
+
+export function isValidMulticastAddress(value: string) {
+  const parts = value.trim().split(".");
+  if (parts.length !== 4) return false;
+  const octets = parts.map((p) => (/^\d+$/.test(p) ? Number(p) : NaN));
+  if (octets.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return false;
+  return octets[0] >= 224 && octets[0] <= 239;
+}
+
+type RadioContextValue = {
+  settings: RadioSettings;
+  setSettings: (value: RadioSettings) => void;
+  channelSecret: string;
+  setChannelSecret: (value: string) => void;
+  saveSettings: (settings: RadioSettings, secret: string) => Promise<boolean>;
+  connectionMode: ConnectionMode;
+  connected: boolean;
+  nativeAvailable: boolean;
+  pttState: PttState;
+  currentSpeaker: string | null;
+  messages: ChatMessage[];
+  currentLocation: SharedLocation | null;
+  toast: string | null;
+  showToast: (message: string) => void;
+  dismissToast: () => void;
+  connect: () => Promise<void>;
+  disconnect: () => Promise<void>;
+  beginTalk: () => void;
+  endTalk: () => void;
+  sendText: (text: string) => boolean;
+  shareCurrentLocation: () => Promise<SharedLocation | null>;
+  copyLocation: (location?: SharedLocation | null) => Promise<void>;
+  openLocation: (location: SharedLocation) => Promise<void>;
+};
+
+const RadioContext = createContext<RadioContextValue | null>(null);
+
+export function RadioProvider({ children }: PropsWithChildren) {
+  const native = useMemo(() => getNativeRadio(), []);
+  const nativeAvailable = native !== null;
+  const [settings, setSettings] = useState(DEFAULTS);
+  const [channelSecret, setChannelSecret] = useState("");
+  const [connectionMode, setConnectionMode] = useState<ConnectionMode>("disconnected");
+  const [connected, setConnected] = useState(false);
+  const [pttState, setPttState] = useState<PttState>("IDLE");
+  const [currentSpeaker, setCurrentSpeaker] = useState<string | null>(null);
+  const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [currentLocation, setCurrentLocation] = useState<SharedLocation | null>(null);
+  const [toast, setToast] = useState<string | null>(null);
+  const toastCallback = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const machine = useRef(new PttStateMachine(DEFAULTS.stationId));
+
+  const showToast = useCallback((message: string) => {
+    setToast(message);
+    if (toastCallback.current) clearTimeout(toastCallback.current);
+    toastCallback.current = setTimeout(() => setToast(null), 3_200);
+  }, []);
+  const dismissToast = useCallback(() => setToast(null), []);
+
+  useEffect(() => {
+    let mounted = true;
+    void (async () => {
+      try {
+        const raw = await AsyncStorage.getItem(PREFS_KEY);
+        if (raw && mounted) {
+          const saved = JSON.parse(raw) as Partial<RadioSettings>;
+          setSettings({ ...DEFAULTS, ...saved, port: Number(saved.port ?? DEFAULT_PORT), channel: Number(saved.channel ?? 1) });
+        }
+      } catch {
+        if (mounted) showToast("Kaydedilmiş tercihler okunamadı; varsayılanlar kullanılıyor.");
+      }
+      try {
+        const secret = await SecureStore.getItemAsync(SECRET_KEY);
+        if (mounted && secret) setChannelSecret(secret);
+      } catch {
+        // SecureStore is unavailable in some preview runtimes; never fall back to plaintext storage.
+      }
+    })();
+    return () => { mounted = false; if (toastCallback.current) clearTimeout(toastCallback.current); };
+  }, [showToast]);
+
+  useEffect(() => {
+    if (!native) return;
+    const statusSub = native.addListener("onStatus", (event) => {
+      if (validPttState(event.state)) setPttState(event.state);
+      setCurrentSpeaker(event.connected ? event.speakerName ?? event.speakerId ?? null : null);
+      setConnected(event.connected);
+      if (event.state === "ERROR" || !event.connected) {
+        machine.current.endTransmit();
+        setPttState("IDLE");
+        setCurrentSpeaker(null);
+        if (event.detail) showToast(event.detail);
+      }
+      if (!event.connected) setConnectionMode("disconnected");
+    });
+    const messageSub = native.addListener("onMessage", (event) => {
+      if (event.senderId === settings.stationId) return;
+      setMessages((list) => [{ id: newMessageId(), senderId: event.senderId, senderName: event.senderId, text: event.text, timestampMs: event.timestampMs, local: false }, ...list].slice(0, 100));
+    });
+    const locationSub = native.addListener("onLocation", (event) => {
+      if (event.senderId === settings.stationId) return;
+      const location = normalizeLocation(event);
+      setMessages((list) => [{ id: newMessageId(), senderId: event.senderId, senderName: event.senderId, text: "Konum paylaştı", timestampMs: event.timestampMs, local: false, location }, ...list].slice(0, 100));
+    });
+    return () => { statusSub.remove(); messageSub.remove(); locationSub.remove(); };
+  }, [native, settings.stationId, showToast]);
+
+  const saveSettings = useCallback(async (next: RadioSettings, secret: string) => {
+    const alias = next.alias.trim();
+    const stationId = next.stationId.trim();
+    const normalized = { ...next, alias, stationId, group: next.group.trim() };
+    const stationIdBytes = utf8ToBytes(stationId).length;
+    if (!alias || alias.length > 32) { showToast("İstasyon adı 1–32 karakter olmalı."); return false; }
+    if (stationIdBytes < 1 || stationIdBytes > 32) { showToast("İstasyon kimliği UTF-8 olarak 1–32 bayt olmalı."); return false; }
+    if (!isValidMulticastAddress(normalized.group)) { showToast("Multicast grubu 224.0.0.0–239.255.255.255 aralığında olmalı."); return false; }
+    if (!Number.isInteger(normalized.port) || normalized.port < 1024 || normalized.port > 65535) { showToast("UDP portu 1024–65535 aralığında olmalı."); return false; }
+    if (!CHANNELS.includes(normalized.channel as (typeof CHANNELS)[number])) { showToast("Kanal 1–8 aralığında olmalı."); return false; }
+    const secretBytes = utf8ToBytes(secret.trim());
+    if (secret.trim().length > 0 && secretBytes.length < 32) { showToast("HMAC anahtarı en az 32 UTF-8 bayt olmalı."); return false; }
+    try {
+      await AsyncStorage.setItem(PREFS_KEY, JSON.stringify(normalized));
+      if (Platform.OS !== "web") {
+        if (secret.trim()) await SecureStore.setItemAsync(SECRET_KEY, secret.trim());
+        else await SecureStore.deleteItemAsync(SECRET_KEY);
+      }
+    } catch {
+      showToast("Ayarlar güvenli biçimde kaydedilemedi. Kanal anahtarı diske yazılmadı.");
+      return false;
+    }
+    setSettings(normalized);
+    setChannelSecret(secret.trim());
+    showToast(Platform.OS === "web" && secret.trim() ? "Ayarlar kaydedildi; önizlemede kanal anahtarı yalnızca bellekte tutulur." : "Ayarlar kaydedildi.");
+    return true;
+  }, [showToast]);
+
+  const connect = useCallback(async () => {
+    if (connected) return;
+    if (!native) {
+      setConnectionMode("demo");
+      setConnected(true);
+      setPttState("IDLE");
+      showToast("Önizleme açık: bu ortam gerçek UDP veya ses yayınlamaz.");
+      return;
+    }
+    if (!channelSecret || utf8ToBytes(channelSecret).length < 32) {
+      showToast("Önce Ayarlar'da en az 32 baytlık ortak HMAC anahtarı kaydedin.");
+      return;
+    }
+    if (Platform.OS !== "android") {
+      showToast("Yerel PTT şu anda yalnızca Android özel derlemesinde kullanılabilir.");
+      return;
+    }
+    try {
+      const microphone = await PermissionsAndroid.request(PermissionsAndroid.PERMISSIONS.RECORD_AUDIO);
+      if (microphone !== PermissionsAndroid.RESULTS.GRANTED) {
+        showToast("Mikrofon izni verilmedi; saha oturumu başlatılmadı.");
+        return;
+      }
+      if (Number(Platform.Version) >= 33) {
+        const notification = await PermissionsAndroid.request(PermissionsAndroid.PERMISSIONS.POST_NOTIFICATIONS);
+        if (notification !== PermissionsAndroid.RESULTS.GRANTED) {
+          showToast("Bildirim izni yok. Android, ön plan radyo servisini yine de kısıtlayabilir.");
+        }
+      }
+      setConnectionMode("native");
+      setConnected(true);
+      setPttState("IDLE");
+      showToast("Yerel radyo servisi başlatılıyor…");
+      const ok = await native.startSession(settings.group, settings.port, settings.channel, channelSecret, settings.stationId, settings.alias);
+      if (!ok) throw new Error("Native radio session declined");
+    } catch (error) {
+      setConnected(false);
+      setConnectionMode("disconnected");
+      showToast(error instanceof Error ? `Radyo başlatılamadı: ${error.message}` : "Radyo başlatılamadı.");
+    }
+  }, [channelSecret, connected, native, settings, showToast]);
+
+  const disconnect = useCallback(async () => {
+    try { native?.stopSession(); } catch { /* native service may already be gone */ }
+    machine.current.endTransmit();
+    setConnected(false);
+    setConnectionMode("disconnected");
+    setPttState("IDLE");
+    setCurrentSpeaker(null);
+    showToast("Radyo oturumu kapatıldı.");
+  }, [native, showToast]);
+
+  const beginTalk = useCallback(() => {
+    if (!connected) { showToast("Önce radyo oturumuna bağlanın."); return; }
+    void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(() => undefined);
+    if (connectionMode === "native" && native) {
+      try { native.pressToTalk(); } catch { showToast("PTT başlatılamadı; kanal durumunu kontrol edin."); }
+      return;
+    }
+    if (!machine.current.beginTransmit()) { showToast("Kanal meşgul."); return; }
+    setPttState("TRANSMITTING");
+    setCurrentSpeaker(settings.alias);
+  }, [connected, connectionMode, native, settings.alias, showToast]);
+
+  const endTalk = useCallback(() => {
+    if (connectionMode === "native" && native) {
+      try { native.releaseToTalk(); } catch { /* service may have stopped */ }
+      return;
+    }
+    machine.current.endTransmit();
+    setPttState("IDLE");
+    setCurrentSpeaker(null);
+  }, [connectionMode, native]);
+
+  const sendText = useCallback((raw: string) => {
+    const text = raw.trim();
+    if (!text) return false;
+    if (text.length > 180) { showToast("Mesaj en fazla 180 karakter olabilir."); return false; }
+    if (utf8ToBytes(text).length > 512) { showToast("Mesajın UTF-8 boyutu 512 baytı aşıyor; metni kısaltın."); return false; }
+    if (!connected) { showToast("Mesaj göndermek için radyo oturumuna bağlanın."); return false; }
+    try {
+      if (connectionMode === "native" && native) native.sendText(text);
+      setMessages((list) => [{ id: newMessageId(), senderId: settings.stationId, senderName: settings.alias, text, timestampMs: Date.now(), local: true }, ...list].slice(0, 100));
+      if (connectionMode === "demo") showToast("Demo mesajı yalnızca bu önizlemede tutuldu; ağa gönderilmedi.");
+      return true;
+    } catch {
+      showToast("Mesaj gönderilemedi.");
+      return false;
+    }
+  }, [connected, connectionMode, native, settings, showToast]);
+
+  const shareCurrentLocation = useCallback(async () => {
+    if (!connected) { showToast("Konum paylaşmak için önce radyo oturumuna bağlanın."); return null; }
+    try {
+      const permission = await Location.requestForegroundPermissionsAsync();
+      if (permission.status !== "granted") { showToast("Konum izni verilmedi; konum paylaşılmadı."); return null; }
+      const position = await Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.High });
+      const location: SharedLocation = {
+        latitude: position.coords.latitude,
+        longitude: position.coords.longitude,
+        accuracyM: position.coords.accuracy,
+        altitudeM: position.coords.altitude,
+        timestampMs: position.timestamp,
+      };
+      if (connectionMode === "native" && native) {
+        native.sendLocation(location.latitude, location.longitude, location.accuracyM ?? -1, location.altitudeM ?? Number.NaN);
+      } else {
+        setMessages((list) => [{ id: newMessageId(), senderId: settings.stationId, senderName: settings.alias, text: "Konum paylaştı", timestampMs: location.timestampMs, local: true, location }, ...list].slice(0, 100));
+        showToast("Konum yalnızca bu önizlemeye eklendi; yerel ağa gönderilmedi.");
+      }
+      setCurrentLocation(location);
+      return location;
+    } catch (error) {
+      showToast(error instanceof Error ? `Konum alınamadı: ${error.message}` : "Konum alınamadı.");
+      return null;
+    }
+  }, [connected, connectionMode, native, settings, showToast]);
+
+  const copyLocation = useCallback(async (location = currentLocation) => {
+    if (!location) { showToast("Kopyalanacak konum yok."); return; }
+    await Clipboard.setStringAsync(formatCoordinates(location.latitude, location.longitude));
+    showToast("Koordinatlar panoya kopyalandı.");
+  }, [currentLocation, showToast]);
+
+  const openLocation = useCallback(async (location: SharedLocation) => {
+    const label = encodeURIComponent(formatCoordinates(location.latitude, location.longitude));
+    const url = Platform.OS === "android" ? `geo:${location.latitude},${location.longitude}?q=${location.latitude},${location.longitude}(${label})` : `https://www.openstreetmap.org/?mlat=${location.latitude}&mlon=${location.longitude}#map=16/${location.latitude}/${location.longitude}`;
+    try { await Linking.openURL(url); } catch { showToast("Harita uygulaması açılamadı."); }
+  }, [showToast]);
+
+  const value = useMemo<RadioContextValue>(() => ({
+    settings, setSettings, channelSecret, setChannelSecret, saveSettings,
+    connectionMode, connected, nativeAvailable, pttState, currentSpeaker, messages, currentLocation,
+    toast, showToast, dismissToast, connect, disconnect, beginTalk, endTalk, sendText,
+    shareCurrentLocation, copyLocation, openLocation,
+  }), [settings, channelSecret, saveSettings, connectionMode, connected, nativeAvailable, pttState, currentSpeaker, messages, currentLocation, toast, showToast, dismissToast, connect, disconnect, beginTalk, endTalk, sendText, shareCurrentLocation, copyLocation, openLocation]);
+
+  return <RadioContext.Provider value={value}>{children}</RadioContext.Provider>;
+}
+
+export function useRadio() {
+  const value = useContext(RadioContext);
+  if (!value) throw new Error("useRadio must be used inside RadioProvider");
+  return value;
+}
+
+export type { ChatMessage, SharedLocation, RadioSettings };

@@ -1,0 +1,682 @@
+package expo.modules.voxradio
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.media.AudioAttributes
+import android.media.AudioFocusRequest
+import android.media.AudioFormat
+import android.media.AudioManager
+import android.media.AudioRecord
+import android.media.AudioTrack
+import android.media.MediaRecorder
+import android.media.audiofx.AcousticEchoCanceler
+import android.media.audiofx.AutomaticGainControl
+import android.media.audiofx.NoiseSuppressor
+import android.net.wifi.WifiManager
+import android.os.Build
+import android.os.IBinder
+import android.os.PowerManager
+import androidx.core.app.NotificationCompat
+import expo.modules.voxradio.audio.OpusCodec
+import expo.modules.voxradio.audio.PassThroughOpusCodec
+import expo.modules.voxradio.network.FrameJitterBuffer
+import expo.modules.voxradio.network.UdpRadioTransport
+import expo.modules.voxradio.protocol.FrameType
+import expo.modules.voxradio.protocol.PacketReplayGuard
+import expo.modules.voxradio.protocol.RadioPacket
+import expo.modules.voxradio.protocol.RadioProtocol
+import expo.modules.voxradio.ptt.PttPhase
+import expo.modules.voxradio.ptt.PttStateMachine
+import java.security.SecureRandom
+import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.ScheduledExecutorService
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
+
+class PttForegroundService : Service() {
+  companion object {
+    const val ACTION_START = "expo.modules.voxradio.START"
+    const val ACTION_STOP = "expo.modules.voxradio.STOP"
+    const val ACTION_PTT_DOWN = "expo.modules.voxradio.PTT_DOWN"
+    const val ACTION_PTT_UP = "expo.modules.voxradio.PTT_UP"
+    const val ACTION_SEND_TEXT = "expo.modules.voxradio.SEND_TEXT"
+    const val ACTION_SEND_LOCATION = "expo.modules.voxradio.SEND_LOCATION"
+
+    const val EXTRA_GROUP = "group"
+    const val EXTRA_PORT = "port"
+    const val EXTRA_CHANNEL = "channel"
+    const val EXTRA_SECRET = "secret"
+    const val EXTRA_SENDER_ID = "senderId"
+    const val EXTRA_SENDER_NAME = "senderName"
+    const val EXTRA_TEXT = "text"
+    const val EXTRA_LATITUDE = "latitude"
+    const val EXTRA_LONGITUDE = "longitude"
+    const val EXTRA_ACCURACY = "accuracyM"
+    const val EXTRA_ALTITUDE = "altitudeM"
+
+    private const val NOTIFICATION_CHANNEL = "andirinvox-radio"
+    private const val NOTIFICATION_ID = 42190
+    private const val LEASE_TIMEOUT_MS = 3_000L
+  }
+
+  private val serviceExecutor = Executors.newSingleThreadExecutor { r -> Thread(r, "andirinvox-ptt-service") }
+  private val heartbeatExecutor: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor { r -> Thread(r, "andirinvox-lease") }
+  private val sequences = FrameType.values().associateWith { AtomicLong(0) }
+  private val replayGuard = PacketReplayGuard()
+  private val secureRandom = SecureRandom()
+  private val sendLock = Any()
+  private val jitter = FrameJitterBuffer(8)
+  private val codec: OpusCodec = PassThroughOpusCodec()
+
+  @Volatile private var transport: UdpRadioTransport? = null
+  @Volatile private var running = false
+  @Volatile private var audioRecord: AudioRecord? = null
+  @Volatile private var audioTrack: AudioTrack? = null
+  @Volatile private var captureThread: Thread? = null
+  @Volatile private var playoutTask: ScheduledFuture<*>? = null
+  @Volatile private var leaseCheckTask: ScheduledFuture<*>? = null
+  @Volatile private var activeSpeakerId: String? = null
+  @Volatile private var activeSpeakerName: String? = null
+  @Volatile private var activeSpeakerSessionId: Long? = null
+  @Volatile private var sessionId = 0L
+  @Volatile private var transmitting = false
+  @Volatile private var currentState = "IDLE"
+  private var pttStateMachine: PttStateMachine? = null
+
+  private var groupAddress = "239.255.42.1"
+  private var port = 42190
+  private var channel = 1
+  private var secret = ByteArray(0)
+  private var senderId = ""
+  private var senderName = "Andırın VOX"
+  private var multicastWakeLock: PowerManager.WakeLock? = null
+  private var focusRequest: AudioFocusRequest? = null
+  private var focusListener: AudioManager.OnAudioFocusChangeListener? = null
+  private var legacyFocusListener: AudioManager.OnAudioFocusChangeListener? = null
+  private var audioModeToRestore: Int? = null
+  private var aec: AcousticEchoCanceler? = null
+  private var ns: NoiseSuppressor? = null
+  private var agc: AutomaticGainControl? = null
+
+  override fun onBind(intent: Intent?): IBinder? = null
+
+  override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+    val command = intent ?: return START_NOT_STICKY
+    if (command.action == ACTION_START) startAsForeground()
+    serviceExecutor.execute {
+      try {
+        when (command.action) {
+          ACTION_START -> if (!running) { readSession(command); openTransport() }
+          ACTION_STOP -> stopSession()
+          ACTION_PTT_DOWN -> beginTransmit()
+          ACTION_PTT_UP -> endTransmit("IDLE")
+          ACTION_SEND_TEXT -> sendText(command.getStringExtra(EXTRA_TEXT).orEmpty())
+          ACTION_SEND_LOCATION -> sendLocation(command)
+        }
+      } catch (error: Exception) {
+        if (command.action == ACTION_START) failSession(error.message ?: "Telsiz oturumu başlatılamadı")
+        else emitStatus("ERROR", error.message ?: "Telsiz komutu tamamlanamadı")
+      }
+    }
+    return START_NOT_STICKY
+  }
+
+  private fun startAsForeground() {
+    createNotificationChannel()
+    val notification = buildNotification("Yerel kanal hazırlanıyor")
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+      startForeground(
+        NOTIFICATION_ID,
+        notification,
+        ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE or ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK,
+      )
+    } else {
+      startForeground(NOTIFICATION_ID, notification)
+    }
+  }
+
+  private fun readSession(intent: Intent) {
+    groupAddress = intent.getStringExtra(EXTRA_GROUP) ?: "239.255.42.1"
+    port = intent.getIntExtra(EXTRA_PORT, 42190)
+    channel = intent.getIntExtra(EXTRA_CHANNEL, 1)
+    secret.fill(0)
+    secret = (intent.getStringExtra(EXTRA_SECRET) ?: "").toByteArray(Charsets.UTF_8)
+    senderId = intent.getStringExtra(EXTRA_SENDER_ID).orEmpty().trim()
+    senderName = intent.getStringExtra(EXTRA_SENDER_NAME) ?: "Andırın VOX"
+    require(senderId.isNotEmpty()) { "Station ID is required" }
+    sessionId = secureRandom.nextInt().toLong() and 0xffffffffL
+    sequences.values.forEach { it.set(0) }
+    replayGuard.reset()
+    activeSpeakerSessionId = null
+    pttStateMachine = PttStateMachine(senderId, LEASE_TIMEOUT_MS)
+    running = true
+    RadioRuntimeState.status = "CONNECTING"
+    emitStatus("CONNECTING", "Yerel ağ açılıyor")
+  }
+
+  private fun openTransport() {
+    try {
+      val opened = UdpRadioTransport(
+        applicationContext,
+        groupAddress,
+        port,
+        onDatagram = { bytes -> serviceExecutor.execute { handleDatagram(bytes) } },
+        onFailure = { message -> serviceExecutor.execute { failSession(message) } },
+      )
+      opened.start()
+      transport = opened
+      if (running) {
+        acquireCpuWakeLock()
+        emitStatus("IDLE", "Multicast hazır")
+        updateNotification("Kanal $channel · yerel ağ hazır")
+        scheduleLeaseCheck()
+      }
+    } catch (error: Exception) {
+      failSession(error.message ?: "Yerel UDP ağı açılamadı")
+    }
+  }
+
+  private fun beginTransmit() {
+    if (!running) {
+      emitStatus("ERROR", "Önce yerel kanala bağlanın")
+      return
+    }
+    expireRemoteSpeaker()
+    if (transmitting) return
+    val stateMachine = pttStateMachine ?: return
+    if (!stateMachine.beginTransmit()) {
+      val snapshot = stateMachine.snapshot()
+      setState(snapshot.phase.name, snapshot.speakerId, snapshot.speakerName)
+      return
+    }
+    try {
+      acquireAudioFocus()
+      val audioManager = getSystemService(AUDIO_SERVICE) as AudioManager
+      audioModeToRestore = audioManager.mode
+      audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
+      val record = createAudioRecord()
+      audioRecord = record
+      record.startRecording()
+      if (record.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
+        throw IllegalStateException("Mikrofon kayıt başlatmadı")
+      }
+      enableAudioEffects(record.audioSessionId)
+      transmitting = true
+      activeSpeakerId = senderId
+      activeSpeakerName = senderName
+      activeSpeakerSessionId = sessionId
+      setState("TRANSMITTING", senderId, senderName)
+      sendFrame(FrameType.START, ByteArray(0))
+      startCapture(record)
+      updateNotification("Kanal $channel · YAYINDA")
+    } catch (error: Exception) {
+      transmitting = false
+      releaseCapture()
+      releaseAudioFocus()
+      restoreAudioMode()
+      stateMachine.endTransmit()
+      activeSpeakerId = null
+      activeSpeakerName = null
+      activeSpeakerSessionId = null
+      emitStatus("ERROR", error.message ?: "Ses yakalama başlatılamadı")
+    }
+  }
+
+  private fun createAudioRecord(): AudioRecord {
+    val sampleRate = PassThroughOpusCodec.SAMPLE_RATE
+    val frameBytes = PassThroughOpusCodec.FRAME_BYTES
+    val minBuffer = AudioRecord.getMinBufferSize(sampleRate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
+    if (minBuffer <= 0) throw IllegalStateException("Cihaz 16 kHz mono PCM ses girişini desteklemiyor")
+    return AudioRecord.Builder()
+      .setAudioSource(MediaRecorder.AudioSource.VOICE_COMMUNICATION)
+      .setAudioFormat(
+        AudioFormat.Builder()
+          .setSampleRate(sampleRate)
+          .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+          .setChannelMask(AudioFormat.CHANNEL_IN_MONO)
+          .build(),
+      )
+      .setBufferSizeInBytes(maxOf(minBuffer * 2, frameBytes * 6))
+      .build()
+      .also { if (it.state != AudioRecord.STATE_INITIALIZED) { it.release(); throw IllegalStateException("AudioRecord başlatılamadı") } }
+  }
+
+  private fun startCapture(record: AudioRecord) {
+    val frameBytes = PassThroughOpusCodec.FRAME_BYTES
+    captureThread = Thread({
+      val input = ByteArray(frameBytes)
+      while (transmitting && !Thread.currentThread().isInterrupted) {
+        try {
+          val read = record.read(input, 0, input.size, AudioRecord.READ_BLOCKING)
+          if (read > 0 && transmitting) {
+            val frame = if (read == frameBytes) input.copyOf() else ByteArray(frameBytes).also { input.copyInto(it, endIndex = read.coerceAtMost(frameBytes)) }
+            sendFrame(FrameType.AUDIO, codec.encode(frame))
+          } else if (read < 0) {
+            postService { if (transmitting) endTransmit("ERROR") }
+            break
+          }
+        } catch (_: IllegalStateException) {
+          break
+        }
+      }
+    }, "andirinvox-audio-capture").apply { isDaemon = true; start() }
+  }
+
+  private fun endTransmit(nextState: String) {
+    if (!transmitting) return
+    transmitting = false
+    sendFrame(FrameType.END, ByteArray(0))
+    if (nextState != "RECEIVING") pttStateMachine?.endTransmit()
+    releaseCapture()
+    releaseAudioEffects()
+    releaseAudioFocus()
+    restoreAudioMode()
+    if (activeSpeakerId == senderId) {
+      activeSpeakerId = null
+      activeSpeakerName = null
+      activeSpeakerSessionId = null
+    }
+    if (nextState == "IDLE") setState("IDLE", null, null)
+    else if (nextState == "ERROR") emitStatus("ERROR", "Ses iletimi durdu")
+    updateNotification("Kanal $channel · yerel ağ hazır")
+  }
+
+  private fun releaseCapture() {
+    val thread = captureThread
+    captureThread = null
+    thread?.interrupt()
+    val record = audioRecord
+    audioRecord = null
+    try { if (record?.recordingState == AudioRecord.RECORDSTATE_RECORDING) record.stop() } catch (_: Exception) { }
+    try { record?.release() } catch (_: Exception) { }
+  }
+
+  private fun startPlayback() {
+    if (playoutTask != null) return
+    try {
+      val sampleRate = PassThroughOpusCodec.SAMPLE_RATE
+      val minimum = AudioTrack.getMinBufferSize(sampleRate, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT)
+      if (minimum <= 0) throw IllegalStateException("Cihaz ses çalma formatını desteklemiyor")
+      val track = AudioTrack.Builder()
+        .setAudioAttributes(
+          AudioAttributes.Builder()
+            .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+            .build(),
+        )
+        .setAudioFormat(
+          AudioFormat.Builder()
+            .setSampleRate(sampleRate)
+            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+            .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+            .build(),
+        )
+        .setTransferMode(AudioTrack.MODE_STREAM)
+        .setBufferSizeInBytes(maxOf(minimum * 2, PassThroughOpusCodec.FRAME_BYTES * 8))
+        .build()
+      if (track.state != AudioTrack.STATE_INITIALIZED) { track.release(); throw IllegalStateException("AudioTrack başlatılamadı") }
+      audioTrack = track
+      track.play()
+      playoutTask = heartbeatExecutor.scheduleAtFixedRate({
+        try {
+          val (_, packet) = jitter.poll() ?: return@scheduleAtFixedRate
+          val pcm = packet?.let(codec::decode) ?: ByteArray(PassThroughOpusCodec.FRAME_BYTES)
+          track.write(pcm, 0, pcm.size, AudioTrack.WRITE_BLOCKING)
+        } catch (_: Exception) {
+          // Playout is best-effort; lease timeout or END closes the track below.
+        }
+      }, 60, PassThroughOpusCodec.FRAME_DURATION_MS.toLong(), TimeUnit.MILLISECONDS)
+    } catch (error: Exception) {
+      stopPlayback()
+      failSession(error.message ?: "Ses çıkışı başlatılamadı")
+    }
+  }
+
+  private fun stopPlayback() {
+    playoutTask?.cancel(true)
+    playoutTask = null
+    jitter.reset()
+    val track = audioTrack
+    audioTrack = null
+    try { if (track?.playState == AudioTrack.PLAYSTATE_PLAYING) track.stop() } catch (_: Exception) { }
+    try { track?.release() } catch (_: Exception) { }
+  }
+
+  private fun handleDatagram(bytes: ByteArray) {
+    if (!running) return
+    val packet = RadioProtocol.decode(bytes, secret) ?: return
+    if (packet.channel != channel || packet.senderId == senderId) return
+    if (!replayGuard.accept(packet.senderId, packet.sessionId, packet.type, packet.sequence)) return
+    val stateMachine = pttStateMachine ?: return
+    when (packet.type) {
+      FrameType.START -> {
+        expireRemoteSpeaker()
+        val wasTransmitting = transmitting
+        if (!stateMachine.receiveStart(packet.senderId, packet.senderId)) {
+          val snapshot = stateMachine.snapshot()
+          if (!wasTransmitting && snapshot.phase == PttPhase.CHANNEL_BUSY) setState(snapshot.phase.name, snapshot.speakerId, snapshot.speakerName)
+          return
+        }
+        if (wasTransmitting) endTransmit("RECEIVING")
+        activeSpeakerId = packet.senderId
+        activeSpeakerName = packet.senderId
+        activeSpeakerSessionId = packet.sessionId
+        setState("RECEIVING", packet.senderId, packet.senderId)
+        startPlayback()
+      }
+      FrameType.AUDIO -> {
+        expireRemoteSpeaker()
+        if (activeSpeakerId == packet.senderId && activeSpeakerSessionId != packet.sessionId) return
+        val wasTransmitting = transmitting
+        if (!stateMachine.receivePacket(packet.senderId, packet.senderId)) {
+          val snapshot = stateMachine.snapshot()
+          if (!wasTransmitting && snapshot.phase == PttPhase.CHANNEL_BUSY) setState(snapshot.phase.name, snapshot.speakerId, snapshot.speakerName)
+          return
+        }
+        if (wasTransmitting) endTransmit("RECEIVING")
+        activeSpeakerSessionId = packet.sessionId
+        if (activeSpeakerId != packet.senderId) {
+          activeSpeakerId = packet.senderId
+          activeSpeakerName = packet.senderId
+          setState("RECEIVING", packet.senderId, packet.senderId)
+          startPlayback()
+          if (!running) return
+        }
+        jitter.offer(packet.sequence, packet.payload)
+      }
+      FrameType.END -> {
+        if (activeSpeakerId == packet.senderId && activeSpeakerSessionId == packet.sessionId && stateMachine.receiveEnd(packet.senderId)) {
+          stopPlayback()
+          activeSpeakerId = null
+          activeSpeakerName = null
+          activeSpeakerSessionId = null
+          setState("IDLE", null, null)
+        }
+      }
+      FrameType.HEARTBEAT -> {
+        if (activeSpeakerId == packet.senderId && activeSpeakerSessionId == packet.sessionId) stateMachine.receivePacket(packet.senderId, packet.senderId)
+      }
+      FrameType.TEXT -> {
+        val text = RadioProtocol.decodeUtf8(packet.payload)?.trim()
+        if (!text.isNullOrEmpty() && packet.payload.size <= 512) {
+          RadioEventHub.emit("onMessage", mapOf(
+            "senderId" to packet.senderId,
+            "text" to text,
+            "timestampMs" to packet.timestampMs,
+            "channel" to packet.channel,
+          ))
+        }
+      }
+      FrameType.LOCATION -> {
+        val location = RadioProtocol.parseLocation(packet.payload) ?: return
+        RadioEventHub.emit("onLocation", location + mapOf(
+          "senderId" to packet.senderId,
+          "timestampMs" to packet.timestampMs,
+          "channel" to packet.channel,
+        ))
+      }
+    }
+  }
+
+  private fun sendText(text: String) {
+    val bytes = text.trim().toByteArray(Charsets.UTF_8)
+    if (!running || bytes.isEmpty() || bytes.size > 512) {
+      emitStatus("ERROR", "Mesaj gönderilemedi: bağlantı veya mesaj boyutunu kontrol edin")
+      return
+    }
+    sendFrame(FrameType.TEXT, bytes)
+  }
+
+  private fun sendLocation(intent: Intent) {
+    if (!running) return
+    try {
+      val latitude = intent.getDoubleExtra(EXTRA_LATITUDE, Double.NaN)
+      val longitude = intent.getDoubleExtra(EXTRA_LONGITUDE, Double.NaN)
+      val accuracy = intent.getDoubleExtra(EXTRA_ACCURACY, -1.0).takeIf { it.isFinite() && it >= 0 }
+      val altitude = intent.getDoubleExtra(EXTRA_ALTITUDE, Double.NaN).takeIf { it.isFinite() }
+      sendFrame(FrameType.LOCATION, RadioProtocol.locationPayload(latitude, longitude, accuracy, altitude))
+    } catch (error: Exception) {
+      emitStatus("ERROR", error.message ?: "Koordinat paketi geçersiz")
+    }
+  }
+
+  private fun sendFrame(type: FrameType, payload: ByteArray) {
+    try {
+      synchronized(sendLock) {
+        if (type == FrameType.AUDIO && !transmitting) return
+        val target = transport ?: return
+        val packet = RadioPacket(
+          type = type,
+          channel = channel,
+          sequence = sequences.getValue(type).getAndUpdate { (it + 1) and 0xffffffffL },
+          timestampMs = System.currentTimeMillis(),
+          senderId = senderId,
+          payload = payload,
+          sessionId = sessionId,
+        )
+        target.send(RadioProtocol.encode(packet, secret))
+      }
+    } catch (error: Exception) {
+      val detail = error.message ?: "UDP paket gönderilemedi"
+      postService { if (running) failSession(detail) }
+    }
+  }
+
+  private fun scheduleLeaseCheck() {
+    leaseCheckTask?.cancel(false)
+    leaseCheckTask = heartbeatExecutor.scheduleAtFixedRate({
+      if (!running) return@scheduleAtFixedRate
+      postService { expireRemoteSpeaker() }
+    }, 500, 500, TimeUnit.MILLISECONDS)
+  }
+
+  private fun expireRemoteSpeaker() {
+    if (pttStateMachine?.tick() == true) {
+      stopPlayback()
+      activeSpeakerId = null
+      activeSpeakerName = null
+      activeSpeakerSessionId = null
+      setState("IDLE", null, null)
+    }
+  }
+
+  private fun acquireAudioFocus() {
+    val manager = getSystemService(AUDIO_SERVICE) as AudioManager
+    val listener = AudioManager.OnAudioFocusChangeListener { change ->
+      if (change <= AudioManager.AUDIOFOCUS_LOSS) postService { endTransmit("IDLE") }
+    }
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+      val request = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE)
+        .setAudioAttributes(
+          AudioAttributes.Builder()
+            .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+            .build(),
+        )
+        .setOnAudioFocusChangeListener(listener)
+        .setWillPauseWhenDucked(true)
+        .build()
+      if (manager.requestAudioFocus(request) != AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
+        throw IllegalStateException("Ses odağı alınamadı")
+      }
+      focusRequest = request
+    } else {
+      legacyFocusListener = listener
+      if (manager.requestAudioFocus(listener, AudioManager.STREAM_VOICE_CALL, AudioManager.AUDIOFOCUS_GAIN_TRANSIENT) != AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
+        throw IllegalStateException("Ses odağı alınamadı")
+      }
+    }
+    focusListener = listener
+  }
+
+  private fun releaseAudioFocus() {
+    val manager = getSystemService(AUDIO_SERVICE) as AudioManager
+    try {
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) focusRequest?.let { manager.abandonAudioFocusRequest(it) }
+      else legacyFocusListener?.let { manager.abandonAudioFocus(it) }
+    } catch (_: Exception) { }
+    focusRequest = null
+    focusListener = null
+    legacyFocusListener = null
+  }
+
+  private fun restoreAudioMode() {
+    val previousMode = audioModeToRestore ?: return
+    audioModeToRestore = null
+    try { (getSystemService(AUDIO_SERVICE) as AudioManager).mode = previousMode } catch (_: Exception) { }
+  }
+
+  private fun postService(action: () -> Unit) {
+    try { serviceExecutor.execute(action) } catch (_: RejectedExecutionException) { }
+  }
+
+  private fun enableAudioEffects(sessionId: Int) {
+    try { if (AcousticEchoCanceler.isAvailable()) aec = AcousticEchoCanceler.create(sessionId)?.apply { enabled = true } } catch (_: Exception) { }
+    try { if (NoiseSuppressor.isAvailable()) ns = NoiseSuppressor.create(sessionId)?.apply { enabled = true } } catch (_: Exception) { }
+    try { if (AutomaticGainControl.isAvailable()) agc = AutomaticGainControl.create(sessionId)?.apply { enabled = true } } catch (_: Exception) { }
+  }
+
+  private fun releaseAudioEffects() {
+    try { aec?.release() } catch (_: Exception) { }
+    try { ns?.release() } catch (_: Exception) { }
+    try { agc?.release() } catch (_: Exception) { }
+    aec = null; ns = null; agc = null
+  }
+
+  private fun acquireCpuWakeLock() {
+    try {
+      val power = getSystemService(POWER_SERVICE) as PowerManager
+      if (multicastWakeLock == null) multicastWakeLock = power.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "AndirinVOX:radio").apply { setReferenceCounted(false) }
+      multicastWakeLock?.takeIf { !it.isHeld }?.acquire()
+    } catch (_: Exception) {
+      emitStatus("WARNING", "CPU kilidi alınamadı; ekran kapalı ağ sürekliliği cihaz ayarına bağlı")
+    }
+  }
+
+  private fun releaseResources() {
+    transmitting = false
+    releaseCapture()
+    releaseAudioEffects()
+    stopPlayback()
+    releaseAudioFocus()
+    restoreAudioMode()
+    leaseCheckTask?.cancel(false)
+    leaseCheckTask = null
+    val activeTransport = transport
+    transport = null
+    try { activeTransport?.close() } catch (_: Exception) { }
+    try { multicastWakeLock?.takeIf { it.isHeld }?.release() } catch (_: Exception) { }
+    multicastWakeLock = null
+    synchronized(sendLock) {
+      secret.fill(0)
+      secret = ByteArray(0)
+    }
+    pttStateMachine?.reset()
+    pttStateMachine = null
+    activeSpeakerId = null
+    activeSpeakerName = null
+    activeSpeakerSessionId = null
+    RadioRuntimeState.status = "IDLE"
+    RadioRuntimeState.activeSpeakerId = null
+    RadioRuntimeState.activeSpeakerName = null
+  }
+
+  private fun stopSession() {
+    if (transmitting) endTransmit("IDLE")
+    running = false
+    releaseResources()
+    emitStatus("IDLE", "Oturum kapandı")
+    stopForegroundCompat()
+    stopSelf()
+  }
+
+  private fun failSession(message: String) {
+    if (transmitting) {
+      try { endTransmit("ERROR") } catch (_: Exception) { releaseCapture() }
+    }
+    running = false
+    releaseResources()
+    emitStatus("ERROR", message)
+    stopForegroundCompat()
+    stopSelf()
+  }
+
+  private fun setState(state: String, speakerId: String?, speakerName: String?) {
+    currentState = state
+    activeSpeakerId = speakerId
+    activeSpeakerName = speakerName
+    RadioRuntimeState.status = state
+    RadioRuntimeState.activeSpeakerId = speakerId
+    RadioRuntimeState.activeSpeakerName = speakerName
+    emitStatus(state, if (speakerName.isNullOrBlank()) "Kanal $channel" else speakerName)
+  }
+
+  private fun emitStatus(state: String, detail: String) {
+    if (state != "WARNING") {
+      currentState = state
+      RadioRuntimeState.status = state
+    }
+    RadioEventHub.emit("onStatus", mapOf(
+      "state" to state,
+      "detail" to detail,
+      "speakerId" to activeSpeakerId,
+      "speakerName" to activeSpeakerName,
+      "channel" to channel,
+      "connected" to running,
+    ))
+  }
+
+  private fun createNotificationChannel() {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+    val manager = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
+    if (manager.getNotificationChannel(NOTIFICATION_CHANNEL) == null) {
+      manager.createNotificationChannel(
+        NotificationChannel(NOTIFICATION_CHANNEL, "Andırın VOX telsiz", NotificationManager.IMPORTANCE_LOW).apply {
+          description = "Yerel ses kanalının ve mikrofon kullanımının durumu"
+          setShowBadge(false)
+        },
+      )
+    }
+  }
+
+  private fun buildNotification(status: String): Notification {
+    val launch = packageManager.getLaunchIntentForPackage(packageName)
+    val pending = launch?.let {
+      PendingIntent.getActivity(this, 0, it, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+    }
+    return NotificationCompat.Builder(this, NOTIFICATION_CHANNEL)
+      .setSmallIcon(android.R.drawable.stat_sys_talk)
+      .setContentTitle("Andırın VOX")
+      .setContentText(status)
+      .setContentIntent(pending)
+      .setCategory(NotificationCompat.CATEGORY_SERVICE)
+      .setPriority(NotificationCompat.PRIORITY_LOW)
+      .setOngoing(true)
+      .setOnlyAlertOnce(true)
+      .build()
+  }
+
+  private fun updateNotification(status: String) {
+    try { (getSystemService(NOTIFICATION_SERVICE) as NotificationManager).notify(NOTIFICATION_ID, buildNotification(status)) } catch (_: Exception) { }
+  }
+
+  @Suppress("DEPRECATION")
+  private fun stopForegroundCompat() {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) stopForeground(STOP_FOREGROUND_REMOVE) else stopForeground(true)
+  }
+
+  override fun onDestroy() {
+    running = false
+    releaseResources()
+    try { heartbeatExecutor.shutdownNow() } catch (_: Exception) { }
+    try { serviceExecutor.shutdownNow() } catch (_: Exception) { }
+    super.onDestroy()
+  }
+}
