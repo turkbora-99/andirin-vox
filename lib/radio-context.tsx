@@ -12,17 +12,20 @@ import { PttStateMachine, type PttState } from "@/src/ptt/state-machine";
 import type { VoxRadioLocation, VoxRadioMessage } from "@/modules/vox-radio/src/VoxRadio.types";
 
 type ConnectionMode = "disconnected" | "native" | "demo";
-type RadioSettings = { alias: string; stationId: string; group: string; port: number; channel: number };
+type RadioSettings = { alias: string; stationId: string; group: string; port: number; channel: number; encryptionEnabled: boolean };
 type SharedLocation = { latitude: number; longitude: number; accuracyM: number | null; altitudeM: number | null; timestampMs: number };
 type ChatMessage = { id: string; senderId: string; senderName: string; text: string; timestampMs: number; local: boolean; location?: SharedLocation };
+type StationTelemetry = { senderId: string; lastSeenMs: number; rttMs: number | null };
+type AudioTelemetry = { dbfs: number; aec: boolean; ns: boolean; agc: boolean; codec: "PCM16"; bitrateKbps: number };
 
 const PREFS_KEY = "andirinvox.preferences.v1";
 const SECRET_KEY = "andirinvox.channel-secret.v1";
+const LAST_SPEAKER_KEY = "andirinvox.last-speaker.v1";
 const DEFAULT_GROUP = "239.255.42.1";
 const DEFAULT_PORT = 42190;
 const CHANNELS = [1, 2, 3, 4, 5, 6, 7, 8] as const;
 const makeStationId = () => `AV-${Math.random().toString(36).slice(2, 7).toUpperCase()}`;
-const DEFAULTS: RadioSettings = { alias: "Andırın İstasyonu", stationId: makeStationId(), group: DEFAULT_GROUP, port: DEFAULT_PORT, channel: 1 };
+const DEFAULTS: RadioSettings = { alias: "Andırın İstasyonu", stationId: makeStationId(), group: DEFAULT_GROUP, port: DEFAULT_PORT, channel: 1, encryptionEnabled: false };
 
 function validPttState(value: string): value is PttState {
   return value === "IDLE" || value === "TRANSMITTING" || value === "RECEIVING" || value === "CHANNEL_BUSY";
@@ -59,6 +62,11 @@ type RadioContextValue = {
   nativeAvailable: boolean;
   pttState: PttState;
   currentSpeaker: string | null;
+  lastSpeaker: string | null;
+  txStartedAt: number | null;
+  unreadCount: number;
+  stations: StationTelemetry[];
+  audioTelemetry: AudioTelemetry | null;
   messages: ChatMessage[];
   currentLocation: SharedLocation | null;
   toast: string | null;
@@ -72,6 +80,7 @@ type RadioContextValue = {
   shareCurrentLocation: () => Promise<SharedLocation | null>;
   copyLocation: (location?: SharedLocation | null) => Promise<void>;
   openLocation: (location: SharedLocation) => Promise<void>;
+  markMessagesRead: () => void;
 };
 
 const RadioContext = createContext<RadioContextValue | null>(null);
@@ -85,6 +94,11 @@ export function RadioProvider({ children }: PropsWithChildren) {
   const [connected, setConnected] = useState(false);
   const [pttState, setPttState] = useState<PttState>("IDLE");
   const [currentSpeaker, setCurrentSpeaker] = useState<string | null>(null);
+  const [lastSpeaker, setLastSpeaker] = useState<string | null>(null);
+  const [txStartedAt, setTxStartedAt] = useState<number | null>(null);
+  const [unreadCount, setUnreadCount] = useState(0);
+  const [stations, setStations] = useState<StationTelemetry[]>([]);
+  const [audioTelemetry, setAudioTelemetry] = useState<AudioTelemetry | null>(null);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [currentLocation, setCurrentLocation] = useState<SharedLocation | null>(null);
   const [toast, setToast] = useState<string | null>(null);
@@ -105,7 +119,7 @@ export function RadioProvider({ children }: PropsWithChildren) {
         const raw = await AsyncStorage.getItem(PREFS_KEY);
         if (raw && mounted) {
           const saved = JSON.parse(raw) as Partial<RadioSettings>;
-          setSettings({ ...DEFAULTS, ...saved, port: Number(saved.port ?? DEFAULT_PORT), channel: Number(saved.channel ?? 1) });
+          setSettings({ ...DEFAULTS, ...saved, port: Number(saved.port ?? DEFAULT_PORT), channel: Number(saved.channel ?? 1), encryptionEnabled: saved.encryptionEnabled === true });
         }
       } catch {
         if (mounted) showToast("Kaydedilmiş tercihler okunamadı; varsayılanlar kullanılıyor.");
@@ -116,6 +130,10 @@ export function RadioProvider({ children }: PropsWithChildren) {
       } catch {
         // SecureStore is unavailable in some preview runtimes; never fall back to plaintext storage.
       }
+      try {
+        const speaker = await AsyncStorage.getItem(LAST_SPEAKER_KEY);
+        if (mounted && speaker) setLastSpeaker(speaker);
+      } catch { /* Recent speaker is a convenience; radio operation does not depend on it. */ }
     })();
     return () => { mounted = false; if (toastCallback.current) clearTimeout(toastCallback.current); };
   }, [showToast]);
@@ -125,11 +143,20 @@ export function RadioProvider({ children }: PropsWithChildren) {
     const statusSub = native.addListener("onStatus", (event) => {
       if (validPttState(event.state)) setPttState(event.state);
       setCurrentSpeaker(event.connected ? event.speakerName ?? event.speakerId ?? null : null);
+      if (event.connected && event.speakerId) {
+        const speaker = event.speakerName ?? event.speakerId;
+        setLastSpeaker(speaker);
+        void AsyncStorage.setItem(LAST_SPEAKER_KEY, speaker).catch(() => undefined);
+      }
+      if (event.state === "TRANSMITTING") setTxStartedAt((current) => current ?? Date.now());
+      else setTxStartedAt(null);
       setConnected(event.connected);
       if (event.state === "ERROR" || !event.connected) {
         machine.current.endTransmit();
         setPttState("IDLE");
         setCurrentSpeaker(null);
+        setTxStartedAt(null);
+        if (!event.connected) setStations([]);
         if (event.detail) showToast(event.detail);
       }
       if (!event.connected) setConnectionMode("disconnected");
@@ -137,19 +164,23 @@ export function RadioProvider({ children }: PropsWithChildren) {
     const messageSub = native.addListener("onMessage", (event) => {
       if (event.senderId === settings.stationId) return;
       setMessages((list) => [{ id: newMessageId(), senderId: event.senderId, senderName: event.senderId, text: event.text, timestampMs: event.timestampMs, local: false }, ...list].slice(0, 100));
+      setUnreadCount((count) => count + 1);
     });
     const locationSub = native.addListener("onLocation", (event) => {
       if (event.senderId === settings.stationId) return;
       const location = normalizeLocation(event);
       setMessages((list) => [{ id: newMessageId(), senderId: event.senderId, senderName: event.senderId, text: "Konum paylaştı", timestampMs: event.timestampMs, local: false, location }, ...list].slice(0, 100));
+      setUnreadCount((count) => count + 1);
     });
-    return () => { statusSub.remove(); messageSub.remove(); locationSub.remove(); };
+    const audioSub = native.addListener("onAudioLevel", (event) => setAudioTelemetry(event));
+    const stationsSub = native.addListener("onStations", (event) => setStations(event.stations));
+    return () => { statusSub.remove(); messageSub.remove(); locationSub.remove(); audioSub.remove(); stationsSub.remove(); };
   }, [native, settings.stationId, showToast]);
 
   const saveSettings = useCallback(async (next: RadioSettings, secret: string) => {
     const alias = next.alias.trim();
     const stationId = next.stationId.trim();
-    const normalized = { ...next, alias, stationId, group: next.group.trim() };
+    const normalized = { ...next, alias, stationId, group: next.group.trim(), encryptionEnabled: next.encryptionEnabled === true };
     const stationIdBytes = utf8ToBytes(stationId).length;
     if (!alias || alias.length > 32) { showToast("İstasyon adı 1–32 karakter olmalı."); return false; }
     if (stationIdBytes < 1 || stationIdBytes > 32) { showToast("İstasyon kimliği UTF-8 olarak 1–32 bayt olmalı."); return false; }
@@ -207,7 +238,7 @@ export function RadioProvider({ children }: PropsWithChildren) {
       setConnected(true);
       setPttState("IDLE");
       showToast("Yerel radyo servisi başlatılıyor…");
-      const ok = await native.startSession(settings.group, settings.port, settings.channel, channelSecret, settings.stationId, settings.alias);
+      const ok = await native.startSession(settings.group, settings.port, settings.channel, channelSecret, settings.stationId, settings.alias, settings.encryptionEnabled);
       if (!ok) throw new Error("Native radio session declined");
     } catch (error) {
       setConnected(false);
@@ -223,6 +254,9 @@ export function RadioProvider({ children }: PropsWithChildren) {
     setConnectionMode("disconnected");
     setPttState("IDLE");
     setCurrentSpeaker(null);
+    setTxStartedAt(null);
+    setStations([]);
+    setAudioTelemetry(null);
     showToast("Radyo oturumu kapatıldı.");
   }, [native, showToast]);
 
@@ -304,12 +338,14 @@ export function RadioProvider({ children }: PropsWithChildren) {
     try { await Linking.openURL(url); } catch { showToast("Harita uygulaması açılamadı."); }
   }, [showToast]);
 
+  const markMessagesRead = useCallback(() => setUnreadCount(0), []);
+
   const value = useMemo<RadioContextValue>(() => ({
     settings, setSettings, channelSecret, setChannelSecret, saveSettings,
-    connectionMode, connected, nativeAvailable, pttState, currentSpeaker, messages, currentLocation,
+    connectionMode, connected, nativeAvailable, pttState, currentSpeaker, lastSpeaker, txStartedAt, unreadCount, stations, audioTelemetry, messages, currentLocation,
     toast, showToast, dismissToast, connect, disconnect, beginTalk, endTalk, sendText,
-    shareCurrentLocation, copyLocation, openLocation,
-  }), [settings, channelSecret, saveSettings, connectionMode, connected, nativeAvailable, pttState, currentSpeaker, messages, currentLocation, toast, showToast, dismissToast, connect, disconnect, beginTalk, endTalk, sendText, shareCurrentLocation, copyLocation, openLocation]);
+    shareCurrentLocation, copyLocation, openLocation, markMessagesRead,
+  }), [settings, channelSecret, saveSettings, connectionMode, connected, nativeAvailable, pttState, currentSpeaker, lastSpeaker, txStartedAt, unreadCount, stations, audioTelemetry, messages, currentLocation, toast, showToast, dismissToast, connect, disconnect, beginTalk, endTalk, sendText, shareCurrentLocation, copyLocation, openLocation, markMessagesRead]);
 
   return <RadioContext.Provider value={value}>{children}</RadioContext.Provider>;
 }
@@ -320,4 +356,4 @@ export function useRadio() {
   return value;
 }
 
-export type { ChatMessage, SharedLocation, RadioSettings };
+export type { AudioTelemetry, ChatMessage, SharedLocation, RadioSettings, StationTelemetry };

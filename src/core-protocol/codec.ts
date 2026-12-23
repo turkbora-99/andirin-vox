@@ -1,3 +1,4 @@
+import { gcm } from "@noble/ciphers/aes.js";
 import { hmac } from "@noble/hashes/hmac";
 import { sha256 } from "@noble/hashes/sha256";
 import { bytesToUtf8, utf8ToBytes } from "@noble/hashes/utils";
@@ -19,6 +20,7 @@ export type VoxPacket = {
   timestampMs: number;
   senderId: string;
   payload: Uint8Array;
+  encrypted?: boolean;
 };
 
 export type SharedLocation = {
@@ -28,7 +30,7 @@ export type SharedLocation = {
   altitudeM: number | null;
 };
 
-export type PacketErrorCode = "short_packet" | "magic" | "version" | "type" | "length" | "channel" | "sender" | "hmac" | "payload";
+export type PacketErrorCode = "short_packet" | "magic" | "version" | "type" | "length" | "channel" | "sender" | "hmac" | "payload" | "encryption";
 
 export class PacketError extends Error {
   constructor(readonly code: PacketErrorCode, message: string) {
@@ -44,11 +46,14 @@ export const PACKET_LIMITS = {
   maxSenderBytes: 32,
   maxTextBytes: 512,
   minSecretBytes: 32,
+  gcmNonceBytes: 12,
+  gcmTagBytes: 16,
 } as const;
 
 const MAGIC_A = 0x56;
 const MAGIC_B = 0x58;
-const VERSION = 2;
+const CLEAR_VERSION = 2;
+const ENCRYPTED_VERSION = 3;
 const VALID_TYPES = new Set<number>(Object.values(PacketType).filter((value) => typeof value === "number") as number[]);
 
 function assertSecret(secret: string): Uint8Array {
@@ -72,7 +77,7 @@ function validateChannel(channel: number): void {
   }
 }
 
-export function encodePacket(packet: VoxPacket, secret: string): Uint8Array {
+export function encodePacket(packet: VoxPacket, secret: string, encryptionEnabled = false): Uint8Array {
   const key = assertSecret(secret);
   validateChannel(packet.channel);
   if (!VALID_TYPES.has(packet.type)) throw new PacketError("type", "Desteklenmeyen paket türü.");
@@ -91,8 +96,9 @@ export function encodePacket(packet: VoxPacket, secret: string): Uint8Array {
     throw new PacketError("sender", "Gönderen kimliği 1–32 UTF-8 bayt olmalıdır.");
   }
   const payload = packet.payload;
-  const length = PACKET_LIMITS.headerBytes + sender.length + payload.length + PACKET_LIMITS.tagBytes;
-  if (length > PACKET_LIMITS.maxBytes || payload.length > 0xffff) {
+  const wirePayloadLength = payload.length + (encryptionEnabled ? PACKET_LIMITS.gcmNonceBytes + PACKET_LIMITS.gcmTagBytes : 0);
+  const length = PACKET_LIMITS.headerBytes + sender.length + wirePayloadLength + PACKET_LIMITS.tagBytes;
+  if (length > PACKET_LIMITS.maxBytes || wirePayloadLength > 0xffff) {
     throw new PacketError("length", "Paket güvenli UDP boyut sınırını aşıyor.");
   }
 
@@ -100,16 +106,32 @@ export function encodePacket(packet: VoxPacket, secret: string): Uint8Array {
   const view = new DataView(signedBytes.buffer);
   signedBytes[0] = MAGIC_A;
   signedBytes[1] = MAGIC_B;
-  signedBytes[2] = VERSION;
+  signedBytes[2] = encryptionEnabled ? ENCRYPTED_VERSION : CLEAR_VERSION;
   signedBytes[3] = packet.type;
   signedBytes[4] = packet.channel;
   view.setUint32(5, packet.sequence, false);
   view.setUint32(9, timestampSeconds, false);
   view.setUint32(13, packet.sessionId, false);
   signedBytes[17] = sender.length;
-  view.setUint16(18, payload.length, false);
+  view.setUint16(18, wirePayloadLength, false);
   signedBytes.set(sender, PACKET_LIMITS.headerBytes);
-  signedBytes.set(payload, PACKET_LIMITS.headerBytes + sender.length);
+  const payloadOffset = PACKET_LIMITS.headerBytes + sender.length;
+  if (encryptionEnabled) {
+    const webCrypto = globalThis.crypto;
+    if (!webCrypto?.getRandomValues) throw new PacketError("encryption", "Güvenli rastgele nonce üretimi kullanılamıyor.");
+    const nonce = webCrypto.getRandomValues(new Uint8Array(PACKET_LIMITS.gcmNonceBytes));
+    const aesKey = sha256(key);
+    try {
+      const aad = signedBytes.subarray(0, payloadOffset);
+      const sealed = gcm(aesKey, nonce, aad).encrypt(payload);
+      signedBytes.set(nonce, payloadOffset);
+      signedBytes.set(sealed, payloadOffset + nonce.length);
+    } catch {
+      throw new PacketError("encryption", "AES-GCM paket şifrelemesi başarısız.");
+    } finally { aesKey.fill(0); }
+  } else {
+    signedBytes.set(payload, payloadOffset);
+  }
 
   const tag = hmac(sha256, key, signedBytes).slice(0, PACKET_LIMITS.tagBytes);
   const packetBytes = new Uint8Array(length);
@@ -118,14 +140,16 @@ export function encodePacket(packet: VoxPacket, secret: string): Uint8Array {
   return packetBytes;
 }
 
-export function decodePacket(packetBytes: Uint8Array, secret: string): VoxPacket {
+export function decodePacket(packetBytes: Uint8Array, secret: string, encryptionEnabled = false): VoxPacket {
   const key = assertSecret(secret);
   if (packetBytes.length < PACKET_LIMITS.headerBytes + 1 + PACKET_LIMITS.tagBytes) {
     throw new PacketError("short_packet", "Paket başlığı veya doğrulama etiketi eksik.");
   }
   if (packetBytes.length > PACKET_LIMITS.maxBytes) throw new PacketError("length", "Paket boyutu üst sınırı aşıyor.");
   if (packetBytes[0] !== MAGIC_A || packetBytes[1] !== MAGIC_B) throw new PacketError("magic", "Paket imzası tanınmadı.");
-  if (packetBytes[2] !== VERSION) throw new PacketError("version", "Protokol sürümü desteklenmiyor.");
+  const version = packetBytes[2];
+  if (version !== CLEAR_VERSION && version !== ENCRYPTED_VERSION) throw new PacketError("version", "Protokol sürümü desteklenmiyor.");
+  if ((version === ENCRYPTED_VERSION) !== encryptionEnabled) throw new PacketError("encryption", "İstasyonların şifreleme ayarı eşleşmiyor.");
 
   const type = packetBytes[3] ?? 0;
   if (!VALID_TYPES.has(type)) throw new PacketError("type", "Paket türü tanınmıyor.");
@@ -154,8 +178,20 @@ export function decodePacket(packetBytes: Uint8Array, secret: string): VoxPacket
     throw new PacketError("sender", "Gönderen kimliği geçerli UTF-8 değil.");
   }
   if (!senderId.trim()) throw new PacketError("sender", "Gönderen kimliği boş olamaz.");
-  const payload = packetBytes.slice(PACKET_LIMITS.headerBytes + senderLength, signedLength);
-  return { type: type as PacketType, channel, sequence, sessionId, timestampMs, senderId, payload };
+  const payloadOffset = PACKET_LIMITS.headerBytes + senderLength;
+  let payload = packetBytes.slice(payloadOffset, signedLength);
+  if (version === ENCRYPTED_VERSION) {
+    if (payload.length < PACKET_LIMITS.gcmNonceBytes + PACKET_LIMITS.gcmTagBytes) throw new PacketError("encryption", "Şifreli payload çok kısa.");
+    const nonce = payload.subarray(0, PACKET_LIMITS.gcmNonceBytes);
+    const sealed = payload.subarray(PACKET_LIMITS.gcmNonceBytes);
+    const aesKey = sha256(key);
+    try {
+      payload = new Uint8Array(gcm(aesKey, nonce, packetBytes.subarray(0, payloadOffset)).decrypt(sealed));
+    } catch {
+      throw new PacketError("encryption", "AES-GCM doğrulaması başarısız; paket veya anahtar yanlış.");
+    } finally { aesKey.fill(0); }
+  }
+  return { type: type as PacketType, channel, sequence, sessionId, timestampMs, senderId, payload, encrypted: version === ENCRYPTED_VERSION };
 }
 
 export function encodeTextPayload(text: string): Uint8Array {

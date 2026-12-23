@@ -11,12 +11,12 @@ class VoxRadioModule : Module() {
 
   override fun definition() = ModuleDefinition {
     Name("VoxRadio")
-    Events("onStatus", "onMessage", "onLocation")
+    Events("onStatus", "onMessage", "onLocation", "onAudioLevel", "onStations")
 
     OnCreate { RadioEventHub.add(eventListener) }
     OnDestroy { RadioEventHub.remove(eventListener) }
 
-    AsyncFunction("startSession") { group: String, port: Int, channel: Int, secret: String, senderId: String, senderName: String ->
+    AsyncFunction("startSession") { group: String, port: Int, channel: Int, secret: String, senderId: String, senderName: String, encryptionEnabled: Boolean ->
       val normalizedSenderId = senderId.trim()
       require(channel in 1..15) { "Channel must be 1..15" }
       require(port in 1024..65535) { "Port must be 1024..65535" }
@@ -33,6 +33,7 @@ class VoxRadioModule : Module() {
         putExtra(PttForegroundService.EXTRA_SECRET, secret)
         putExtra(PttForegroundService.EXTRA_SENDER_ID, normalizedSenderId)
         putExtra(PttForegroundService.EXTRA_SENDER_NAME, senderName)
+        putExtra(PttForegroundService.EXTRA_ENCRYPTION, encryptionEnabled)
       }
       ContextCompat.startForegroundService(context, intent)
       true

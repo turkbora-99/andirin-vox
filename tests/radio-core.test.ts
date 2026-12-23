@@ -52,6 +52,16 @@ describe("authenticated LAN protocol", () => {
     expect(() => decodePacket(corrupted, secret)).toThrowError(/HMAC/);
   });
 
+  it("encrypts v3 payloads with AES-GCM and rejects mismatched channel modes", () => {
+    const encrypted = encodePacket(packet(), secret, true);
+    expect(encrypted[2]).toBe(3);
+    const decoded = decodePacket(encrypted, secret, true);
+    expect(decoded.encrypted).toBe(true);
+    expect(decodeTextPayload(decoded.payload)).toBe("Dağ geçidindeyim, sinyal iyi.");
+    expect(() => decodePacket(encrypted, secret, false)).toThrowError(/şifreleme ayarı/);
+    expect(() => decodePacket(encodePacket(packet(), secret), secret, true)).toThrowError(/şifreleme ayarı/);
+  });
+
   it("round-trips coordinates, accuracy and altitude without trusting absent values", () => {
     const encoded = encodeLocationPayload({ latitude: 37.57639, longitude: 36.35056, accuracyM: 7.5, altitudeM: 1050 });
     const decoded = decodeLocationPayload(encoded);

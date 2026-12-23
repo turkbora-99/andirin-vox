@@ -12,6 +12,8 @@ const MIN_ZOOM = 7;
 const MAX_ZOOM = 17;
 const TILE_HOSTS = ["a", "b", "c"];
 
+type SharedLocationPin = { id: string; name: string; location: SharedLocation };
+
 function project(latitude: number, longitude: number, zoom: number) {
   const scale = TILE_SIZE * 2 ** zoom;
   const lat = Math.max(-85.05112878, Math.min(85.05112878, latitude));
@@ -34,8 +36,47 @@ function wrap(value: number, modulus: number) {
   return ((value % modulus) + modulus) % modulus;
 }
 
-export function TerrainMap({ marker, onCenter }: { marker: SharedLocation | null; onCenter?: (center: { latitude: number; longitude: number }) => void }) {
-  const [center, setCenter] = useState(ANDIRIN_CENTER);
+function routeBetween(from: SharedLocation, to: SharedLocation) {
+  const toRadians = (degrees: number) => (degrees * Math.PI) / 180;
+  const lat1 = toRadians(from.latitude);
+  const lat2 = toRadians(to.latitude);
+  const deltaLat = lat2 - lat1;
+  const deltaLon = toRadians(to.longitude - from.longitude);
+  const a = Math.sin(deltaLat / 2) ** 2 + Math.cos(lat1) * Math.cos(lat2) * Math.sin(deltaLon / 2) ** 2;
+  const distanceM = 6_371_000 * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+  const y = Math.sin(deltaLon) * Math.cos(lat2);
+  const x = Math.cos(lat1) * Math.sin(lat2) - Math.sin(lat1) * Math.cos(lat2) * Math.cos(deltaLon);
+  const bearing = (Math.atan2(y, x) * 180 / Math.PI + 360) % 360;
+  const directions = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"];
+  return { distanceM, bearing, direction: directions[Math.round(bearing / 45) % directions.length] };
+}
+
+function formatDistance(distanceM: number) {
+  return distanceM < 1_000 ? `${Math.round(distanceM)} m` : `${(distanceM / 1_000).toFixed(1)} km`;
+}
+
+export function TerrainMap({
+  marker,
+  sharedLocations = [],
+  selectedLocation = null,
+  selectedName = null,
+  onCenter,
+  onSelectLocation,
+  onRequestLocation,
+  onCopyLocation,
+  onOpenLocation,
+}: {
+  marker: SharedLocation | null;
+  sharedLocations?: SharedLocationPin[];
+  selectedLocation?: SharedLocation | null;
+  selectedName?: string | null;
+  onCenter?: (center: { latitude: number; longitude: number }) => void;
+  onSelectLocation?: (location: SharedLocation, name: string) => void;
+  onRequestLocation?: () => void;
+  onCopyLocation?: (location: SharedLocation) => void;
+  onOpenLocation?: (location: SharedLocation) => void;
+}) {
+  const [center, setCenter] = useState(() => marker ? { latitude: marker.latitude, longitude: marker.longitude } : ANDIRIN_CENTER);
   const [zoom, setZoom] = useState(INITIAL_ZOOM);
   const [viewport, setViewport] = useState({ width: 0, height: 0 });
   const [tilesUnavailable, setTilesUnavailable] = useState(false);
@@ -93,10 +134,23 @@ export function TerrainMap({ marker, onCenter }: { marker: SharedLocation | null
     onPanResponderRelease: onPanEnd,
     onPanResponderTerminate: onPanEnd,
   }), [onPanEnd, onPanGrant, onPanMove]);
-  const markerScreen = marker ? (() => {
-    const position = project(marker.latitude, marker.longitude, zoom);
+
+  const toScreen = useCallback((location: Pick<SharedLocation, "latitude" | "longitude">) => {
+    const position = project(location.latitude, location.longitude, zoom);
     return { x: viewport.width / 2 + position.x - centerWorld.x, y: viewport.height / 2 + position.y - centerWorld.y };
-  })() : null;
+  }, [centerWorld.x, centerWorld.y, viewport.height, viewport.width, zoom]);
+  const markerScreen = marker ? toScreen(marker) : null;
+  const activeTarget: SharedLocation = selectedLocation ?? marker ?? {
+    latitude: center.latitude,
+    longitude: center.longitude,
+    accuracyM: null,
+    altitudeM: null,
+    timestampMs: 0,
+  };
+  const route = marker && selectedLocation ? routeBetween(marker, selectedLocation) : null;
+  const accuracyRadius = marker && marker.accuracyM != null
+    ? Math.max(10, Math.min(150, marker.accuracyM / Math.max(0.1, metersPerPixel)))
+    : 15;
 
   return (
     <View
@@ -113,85 +167,160 @@ export function TerrainMap({ marker, onCenter }: { marker: SharedLocation | null
           onError={() => setTilesUnavailable(true)}
         />
       ))}
+
       {tilesUnavailable ? (
         <View pointerEvents="none" style={styles.tileError}>
-          <Ionicons name="cloud-offline-outline" size={18} color={Vox.amber} />
-          <Text style={styles.tileErrorText}>Topoğrafik karo bağlantısı yok. GPS ve yerel PTT internetten bağımsızdır.</Text>
+          <Ionicons name="cloud-offline-outline" size={17} color={Vox.amber} />
+          <Text style={styles.tileErrorText}>OpenTopoMap karoları yüklenemedi. Harita yalnızca çevrimiçi kullanılabilir.</Text>
         </View>
       ) : null}
+
       <View pointerEvents="none" style={styles.centerCrosshair}>
-        <View style={styles.crosshairRing}>
-          <View style={styles.crosshairDot} />
-        </View>
+        <View style={styles.crosshairRing}><View style={styles.crosshairDot} /></View>
       </View>
-      <View pointerEvents="none" style={styles.centerLabel}>
-        <Text style={styles.centerLabelTitle}>HARİTA MERKEZİ</Text>
-        <Text style={styles.centerLabelCoordinate}>{formatCoordinates(center.latitude, center.longitude)}</Text>
-      </View>
-      {markerScreen && markerScreen.x > -24 && markerScreen.x < viewport.width + 24 && markerScreen.y > -42 && markerScreen.y < viewport.height + 8 ? (
-        <View pointerEvents="none" style={[styles.markerPin, { left: markerScreen.x - 17, top: markerScreen.y - 36 }]}>
-          <View style={styles.markerHalo}>
-            <Ionicons name="navigate" size={16} color={Vox.background} />
+
+      {markerScreen && markerScreen.x > -160 && markerScreen.x < viewport.width + 160 && markerScreen.y > -160 && markerScreen.y < viewport.height + 160 ? (
+        <View pointerEvents="none" style={styles.markerLayer}>
+          <View style={[styles.accuracyRing, { width: accuracyRadius * 2, height: accuracyRadius * 2, borderRadius: accuracyRadius, left: markerScreen.x - accuracyRadius, top: markerScreen.y - accuracyRadius }]} />
+          <View style={[styles.currentMarker, { left: markerScreen.x - 15, top: markerScreen.y - 32 }]}>
+            <View style={styles.currentMarkerHead}><Ionicons name="navigate" size={14} color={Vox.background} /></View>
           </View>
         </View>
       ) : null}
-      <View style={styles.mapTopLeft}>
-        <View style={styles.layerBadge}><View style={styles.layerDot} /><Text style={styles.layerBadgeText}>TOPO / {zoom}Z</Text></View>
+
+      {sharedLocations.map((pin) => {
+        const point = toScreen(pin.location);
+        if (point.x < -40 || point.x > viewport.width + 40 || point.y < -48 || point.y > viewport.height + 40) return null;
+        return (
+          <Pressable
+            key={pin.id}
+            accessibilityRole="button"
+            accessibilityLabel={`${pin.name} konumu, ${formatCoordinates(pin.location.latitude, pin.location.longitude)}`}
+            onPress={() => onSelectLocation?.(pin.location, pin.name)}
+            style={[styles.sharedPin, { left: point.x - 12, top: point.y - 30 }]}
+          >
+            <View style={styles.sharedPinHead}><Ionicons name="location-sharp" size={19} color={Vox.background} /></View>
+            <View style={styles.pinLabel}><Text numberOfLines={1} style={styles.pinLabelText}>{pin.name}</Text></View>
+          </Pressable>
+        );
+      })}
+
+      <View style={styles.layerCapsule}>
+        <Ionicons name="layers-outline" size={14} color={Vox.lime} />
+        <View style={styles.layerCopy}>
+          <Text style={styles.layerTitle}>OPENTOPOMAP</Text>
+          <Text style={styles.layerSubTitle}>ÇEVRİMİÇİ KARO · {zoom}Z</Text>
+        </View>
       </View>
+      <View style={styles.offlineCapsule} accessibilityLabel="Çevrimdışı: karolar indirilmedi, çevrimdışı kullanım garantisi yok">
+        <Ionicons name="cloud-offline-outline" size={13} color={Vox.amber} />
+        <Text style={styles.offlineText}>ÇEVRİMDIŞI: karo indirilmedi · garanti yok</Text>
+      </View>
+
+      <View style={styles.topRightControls}>
+        <View style={styles.zoomCapsule}>
+          <Pressable accessibilityRole="button" accessibilityLabel="Yakınlaştır" onPress={() => setZoom((value) => Math.min(MAX_ZOOM, value + 1))} style={styles.controlButton}>
+            <Ionicons name="add" size={19} color={Vox.text} />
+          </Pressable>
+          <View style={styles.controlDivider} />
+          <Pressable accessibilityRole="button" accessibilityLabel="Uzaklaştır" onPress={() => setZoom((value) => Math.max(MIN_ZOOM, value - 1))} style={styles.controlButton}>
+            <Ionicons name="remove" size={19} color={Vox.text} />
+          </Pressable>
+        </View>
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel="Konumumu al ve paylaş"
+          onPress={() => onRequestLocation?.()}
+          style={styles.locationRequestButton}
+        >
+          <Ionicons name="navigate-outline" size={16} color={Vox.cyan} />
+          <Text style={styles.locationRequestText}>KONUMUM</Text>
+        </Pressable>
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={marker ? "Son konuma ortala" : "Andırın merkezine ortala"}
+          onPress={() => {
+            const target = marker ? { latitude: marker.latitude, longitude: marker.longitude } : ANDIRIN_CENTER;
+            setCenter(target);
+            setZoom(INITIAL_ZOOM);
+            onCenter?.(target);
+          }}
+          style={styles.recenterButton}
+        >
+          <Ionicons name="locate-outline" size={16} color={Vox.cyan} />
+          <Text style={styles.locationRequestText}>ORTALA</Text>
+        </Pressable>
+      </View>
+
+      {route ? (
+        <View style={styles.routeCapsule} accessibilityLabel={`Mesafe ${formatDistance(route.distanceM)}, yön ${Math.round(route.bearing)} derece ${route.direction}`}>
+          <Ionicons name="navigate" size={13} color={Vox.cyan} />
+          <Text style={styles.routeText}>{formatDistance(route.distanceM)}  ·  {Math.round(route.bearing)}° {route.direction}</Text>
+          <Text numberOfLines={1} style={styles.routeName}>{selectedName ?? "SEÇİLİ KONUM"}</Text>
+        </View>
+      ) : null}
+
+      <View style={styles.locationDock}>
+        <View style={styles.coordinateCopy}>
+          <Text numberOfLines={1} style={styles.coordinateTitle}>{selectedName ? `PAYLAŞILAN · ${selectedName}` : marker ? "SON İSTENEN KONUM" : "HARİTA MERKEZİ"}</Text>
+          <Text style={styles.coordinateText}>{formatCoordinates(activeTarget.latitude, activeTarget.longitude)}</Text>
+        </View>
+        <View style={styles.scaleBadge}><View style={styles.scaleLine} /><Text style={styles.scaleText}>{scaleLabel}</Text></View>
+        <Pressable accessibilityRole="button" accessibilityLabel="Koordinatı kopyala" onPress={() => onCopyLocation?.(activeTarget)} style={styles.actionButton}>
+          <Ionicons name="copy-outline" size={16} color={Vox.cyan} />
+        </Pressable>
+        <Pressable accessibilityRole="button" accessibilityLabel="Koordinatı haritada aç" onPress={() => onOpenLocation?.(activeTarget)} style={styles.actionButton}>
+          <Ionicons name="open-outline" size={16} color={Vox.cyan} />
+        </Pressable>
+      </View>
+
       <View pointerEvents="none" style={styles.mapAttribution}>
         <Text style={styles.mapAttributionText}>© OpenStreetMap · SRTM · OpenTopoMap · CC BY-SA 3.0</Text>
       </View>
-      <View style={styles.zoomControls}>
-        <Pressable accessibilityRole="button" accessibilityLabel="Yakınlaştır" onPress={() => setZoom((z) => Math.min(MAX_ZOOM, z + 1))} style={styles.zoomButton}>
-          <Ionicons name="add" size={21} color={Vox.text} />
-        </Pressable>
-        <View style={styles.zoomDivider} />
-        <Pressable accessibilityRole="button" accessibilityLabel="Uzaklaştır" onPress={() => setZoom((z) => Math.max(MIN_ZOOM, z - 1))} style={styles.zoomButton}>
-          <Ionicons name="remove" size={21} color={Vox.text} />
-        </Pressable>
-      </View>
-      <Pressable
-        accessibilityRole="button"
-        accessibilityLabel={marker ? "Paylaşılan konuma odaklan" : "Andırın merkezine dön"}
-        onPress={() => {
-          const target = marker ? { latitude: marker.latitude, longitude: marker.longitude } : ANDIRIN_CENTER;
-          setCenter(target);
-          setZoom(INITIAL_ZOOM);
-          onCenter?.(target);
-        }}
-        style={styles.recenterButton}
-      >
-        <Ionicons name="locate-outline" size={17} color={Vox.cyan} />
-      </Pressable>
-      <View style={styles.scaleBadge}><View style={styles.scaleLine} /><Text style={styles.scaleText}>{scaleLabel}</Text></View>
     </View>
   );
 }
 
 const styles = StyleSheet.create({
-  map: { width: "100%", height: 430, overflow: "hidden", borderRadius: 20, backgroundColor: "#1D322B", borderColor: Vox.border, borderWidth: 1, position: "relative" },
+  map: { flex: 1, width: "100%", overflow: "hidden", backgroundColor: "#1D322B", position: "relative" },
   tile: { width: TILE_SIZE, height: TILE_SIZE, position: "absolute" },
-  mapTopLeft: { position: "absolute", top: 12, left: 12 },
-  mapAttribution: { position: "absolute", top: 48, left: 12, maxWidth: 225, borderRadius: 6, paddingHorizontal: 6, paddingVertical: 4, backgroundColor: "#071018D9" },
-  mapAttributionText: { color: Vox.text, fontSize: 7, lineHeight: 10, fontWeight: "700" },
-  layerBadge: { flexDirection: "row", alignItems: "center", gap: 7, borderRadius: 8, paddingHorizontal: 9, paddingVertical: 7, backgroundColor: "#071018E8", borderColor: "#88A89A55", borderWidth: 1 },
-  layerDot: { width: 7, height: 7, borderRadius: 4, backgroundColor: Vox.lime },
-  layerBadgeText: { color: Vox.text, fontSize: 9, fontWeight: "900", letterSpacing: 1.2 },
-  zoomControls: { position: "absolute", right: 12, top: 12, overflow: "hidden", borderRadius: 12, borderWidth: 1, borderColor: "#FFFFFF30", backgroundColor: "#071018E8" },
-  zoomButton: { width: 42, height: 42, alignItems: "center", justifyContent: "center" },
-  zoomDivider: { height: 1, backgroundColor: "#FFFFFF22", marginHorizontal: 8 },
-  recenterButton: { position: "absolute", right: 12, bottom: 54, width: 42, height: 42, borderRadius: 12, borderWidth: 1, borderColor: "#FFFFFF30", backgroundColor: "#071018E8", alignItems: "center", justifyContent: "center" },
+  layerCapsule: { position: "absolute", top: 10, left: 10, flexDirection: "row", alignItems: "center", gap: 7, borderRadius: 11, paddingHorizontal: 10, paddingVertical: 7, backgroundColor: "#071018E8", borderColor: "#FFFFFF30", borderWidth: 1 },
+  layerCopy: { gap: 2 },
+  layerTitle: { color: Vox.text, fontSize: 9, fontWeight: "900", letterSpacing: 0.7 },
+  layerSubTitle: { color: Vox.muted, fontSize: 7, fontWeight: "800", letterSpacing: 0.4 },
+  offlineCapsule: { position: "absolute", top: 53, left: 10, maxWidth: 210, flexDirection: "row", alignItems: "center", gap: 6, borderRadius: 9, paddingHorizontal: 8, paddingVertical: 6, backgroundColor: "#071018E8", borderColor: `${Vox.amber}88`, borderWidth: 1 },
+  offlineText: { flex: 1, color: Vox.amber, fontSize: 8, lineHeight: 11, fontWeight: "800" },
+  topRightControls: { position: "absolute", top: 10, right: 10, alignItems: "flex-end", gap: 7 },
+  zoomCapsule: { flexDirection: "row", alignItems: "center", borderRadius: 11, borderWidth: 1, borderColor: "#FFFFFF30", backgroundColor: "#071018E8", overflow: "hidden" },
+  controlButton: { width: 36, height: 34, alignItems: "center", justifyContent: "center" },
+  controlDivider: { width: 1, height: 21, backgroundColor: "#FFFFFF22" },
+  locationRequestButton: { minHeight: 34, flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 6, borderRadius: 10, paddingHorizontal: 9, backgroundColor: "#071018E8", borderColor: "#FFFFFF30", borderWidth: 1 },
+  locationRequestText: { color: Vox.text, fontSize: 8, fontWeight: "900", letterSpacing: 0.5 },
+  recenterButton: { minHeight: 32, flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 6, borderRadius: 10, paddingHorizontal: 9, backgroundColor: "#071018E8", borderColor: "#FFFFFF30", borderWidth: 1 },
   centerCrosshair: { position: "absolute", left: "50%", top: "50%", width: 0, height: 0, alignItems: "center", justifyContent: "center" },
   crosshairRing: { width: 27, height: 27, borderRadius: 14, borderWidth: 1.3, borderColor: "#071018CC", alignItems: "center", justifyContent: "center", backgroundColor: "#FFFFFF25" },
   crosshairDot: { width: 5, height: 5, borderRadius: 3, backgroundColor: Vox.lime, borderColor: "#071018", borderWidth: 1 },
-  centerLabel: { position: "absolute", bottom: 12, left: 12, borderRadius: 9, paddingHorizontal: 9, paddingVertical: 6, backgroundColor: "#071018E8" },
-  centerLabelTitle: { color: Vox.lime, fontSize: 8, fontWeight: "900", letterSpacing: 1.2 },
-  centerLabelCoordinate: { color: Vox.text, fontSize: 9, marginTop: 2, fontVariant: ["tabular-nums"] },
-  markerPin: { position: "absolute", alignItems: "center", justifyContent: "center" },
-  markerHalo: { width: 30, height: 30, borderRadius: 16, backgroundColor: Vox.cyan, alignItems: "center", justifyContent: "center", borderColor: "#071018", borderWidth: 2 },
-  scaleBadge: { position: "absolute", bottom: 14, right: 64, alignItems: "center", gap: 3, backgroundColor: "#071018C8", paddingHorizontal: 8, paddingVertical: 5, borderRadius: 7 },
-  scaleLine: { width: 30, height: 3, borderColor: Vox.text, borderWidth: 1 },
-  scaleText: { color: Vox.text, fontSize: 8, fontWeight: "700" },
-  tileError: { position: "absolute", zIndex: 5, top: 70, left: 14, right: 14, borderRadius: 10, backgroundColor: "#071018EC", borderColor: Vox.amber, borderWidth: 1, padding: 10, flexDirection: "row", gap: 8, alignItems: "center" },
-  tileErrorText: { flex: 1, fontSize: 11, lineHeight: 15, color: Vox.text, fontWeight: "600" },
+  markerLayer: { ...StyleSheet.absoluteFill },
+  accuracyRing: { position: "absolute", borderWidth: 1.5, borderColor: `${Vox.cyan}CC`, backgroundColor: `${Vox.cyan}25` },
+  currentMarker: { position: "absolute", alignItems: "center", justifyContent: "center" },
+  currentMarkerHead: { width: 30, height: 30, borderRadius: 16, backgroundColor: Vox.cyan, alignItems: "center", justifyContent: "center", borderColor: "#071018", borderWidth: 2 },
+  sharedPin: { position: "absolute", zIndex: 4, width: 26, height: 36, alignItems: "center" },
+  sharedPinHead: { width: 25, height: 25, borderRadius: 13, backgroundColor: Vox.lime, alignItems: "center", justifyContent: "center", borderColor: "#071018", borderWidth: 2 },
+  pinLabel: { position: "absolute", left: 22, top: 2, maxWidth: 94, borderRadius: 6, paddingHorizontal: 5, paddingVertical: 3, backgroundColor: "#071018E8", borderColor: `${Vox.lime}66`, borderWidth: 1 },
+  pinLabelText: { color: Vox.text, fontSize: 8, fontWeight: "800" },
+  routeCapsule: { position: "absolute", left: 10, right: 10, bottom: 74, minHeight: 31, flexDirection: "row", alignItems: "center", gap: 7, borderRadius: 10, paddingHorizontal: 9, paddingVertical: 6, backgroundColor: "#071018E8", borderColor: `${Vox.cyan}77`, borderWidth: 1 },
+  routeText: { color: Vox.text, fontSize: 10, fontWeight: "900", fontVariant: ["tabular-nums"] },
+  routeName: { flex: 1, color: Vox.muted, fontSize: 8, textAlign: "right", fontWeight: "800" },
+  locationDock: { position: "absolute", left: 10, right: 10, bottom: 20, minHeight: 46, flexDirection: "row", alignItems: "center", gap: 7, borderRadius: 12, paddingHorizontal: 9, paddingVertical: 6, backgroundColor: "#071018E8", borderColor: "#FFFFFF30", borderWidth: 1 },
+  coordinateCopy: { flex: 1, minWidth: 0, gap: 3 },
+  coordinateTitle: { color: Vox.lime, fontSize: 7, fontWeight: "900", letterSpacing: 0.65 },
+  coordinateText: { color: Vox.text, fontSize: 10, fontWeight: "800", fontVariant: ["tabular-nums"] },
+  scaleBadge: { alignItems: "center", gap: 3, paddingHorizontal: 4 },
+  scaleLine: { width: 24, height: 3, borderColor: Vox.text, borderWidth: 1 },
+  scaleText: { color: Vox.text, fontSize: 7, fontWeight: "700" },
+  actionButton: { width: 32, height: 32, borderRadius: 9, alignItems: "center", justifyContent: "center", backgroundColor: "#FFFFFF0B", borderColor: "#FFFFFF24", borderWidth: 1 },
+  mapAttribution: { position: "absolute", bottom: 2, left: 8, right: 8, alignItems: "flex-end" },
+  mapAttributionText: { color: "#FFFFFFCC", fontSize: 7, lineHeight: 9, fontWeight: "700", textShadowColor: "#071018", textShadowRadius: 3 },
+  tileError: { position: "absolute", zIndex: 5, top: 94, left: 10, right: 10, borderRadius: 10, backgroundColor: "#071018EC", borderColor: Vox.amber, borderWidth: 1, padding: 9, flexDirection: "row", gap: 7, alignItems: "center" },
+  tileErrorText: { flex: 1, fontSize: 10, lineHeight: 14, color: Vox.text, fontWeight: "600" },
 });

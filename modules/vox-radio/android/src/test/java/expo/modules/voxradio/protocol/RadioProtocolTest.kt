@@ -4,6 +4,8 @@ import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
+import javax.crypto.Mac
+import javax.crypto.spec.SecretKeySpec
 
 class RadioProtocolTest {
   private val secret = "andirin-vox-test-key-is-at-least-32-bytes".toByteArray(Charsets.UTF_8)
@@ -33,6 +35,28 @@ class RadioProtocolTest {
     assertNull(RadioProtocol.decode(encoded, "wrong-key-that-is-at-least-32-bytes".toByteArray(Charsets.UTF_8)))
     val changed = encoded.copyOf().also { it[5] = (it[5].toInt() xor 0x01).toByte() }
     assertNull(RadioProtocol.decode(changed, secret))
+  }
+
+  @Test
+  fun `round trips AES-GCM v3 and rejects wrong mode key and ciphertext`() {
+    val packet = RadioPacket(FrameType.TEXT, 3, 43, 1_700_000_000_123, "station-a", "Konum güvenli".toByteArray(Charsets.UTF_8), 0x12345678L)
+    val encoded = RadioProtocol.encode(packet, secret, encryptionEnabled = true)
+
+    assertEquals(3, encoded[2].toInt())
+    val decoded = RadioProtocol.decode(encoded, secret, encryptionEnabled = true)
+    assertEquals(packet.payload.toList(), decoded?.payload?.toList())
+    assertNull(RadioProtocol.decode(encoded, secret, encryptionEnabled = false))
+    assertNull(RadioProtocol.decode(encoded, "wrong-key-that-is-at-least-32-bytes".toByteArray(Charsets.UTF_8), encryptionEnabled = true))
+
+    val tampered = encoded.copyOf()
+    val senderBytes = packet.senderId.toByteArray(Charsets.UTF_8).size
+    val ciphertextOffset = RadioProtocol.HEADER_BYTES + senderBytes + 12
+    tampered[ciphertextOffset] = (tampered[ciphertextOffset].toInt() xor 0x01).toByte()
+    val signedLength = tampered.size - RadioProtocol.TAG_BYTES
+    val mac = Mac.getInstance("HmacSHA256")
+    mac.init(SecretKeySpec(secret, "HmacSHA256"))
+    mac.doFinal(tampered.copyOfRange(0, signedLength)).copyOf(RadioProtocol.TAG_BYTES).copyInto(tampered, signedLength)
+    assertNull(RadioProtocol.decode(tampered, secret, encryptionEnabled = true))
   }
 
   @Test

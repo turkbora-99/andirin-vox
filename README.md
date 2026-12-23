@@ -1,36 +1,34 @@
 # Andırın VOX
 
-Aynı Wi‑Fi/hotspot yerel ağında internet olmadan PTT sesi, kısa metin ve kullanıcı isteğiyle koordinat paylaşımı için Android odaklı bir saha uygulaması.
+Aynı yerel Wi‑Fi/hotspot ağındaki Android istasyonları için PTT, kısa metin ve kullanıcı isteğiyle koordinat paylaşımı sunan saha uygulaması.
 
-## Geliştirme ve doğrulama
+## Tasarım ve ekranlar
+
+Başlangıçta [Saha Tasarım Sistemi](docs/design-system.md) renk tokenlarını, tipografiyi, aralıkları ve durum rozetlerini tanımlar. Ardından [Ekran Bileşen Mimarisi](docs/screen-architecture.md) dört sekmenin ortak HUD'ını, bileşenlerini ve veri akışını açıklar. Refaktör edilmiş kaynak kodlar `app/(tabs)/index.tsx`, `map.tsx`, `messages.tsx` ve `settings.tsx` dosyalarındadır.
+
+## Geliştirme ve kontroller
 
 ```bash
 pnpm check
 pnpm test
+pnpm lint
 pnpm exec expo install --check
 ```
 
-`pnpm db:push` bu uygulamanın yerel PTT geliştirmesi için gerekli değildir. Yönetilen veritabanı geliştirme/test/üretim için paylaşılır; şema değişikliği açıkça gerekli olmadıkça çalıştırmayın. Web önizlemesi Expo Router üzerinden arayüz/demo davranışını gösterir; gerçek UDP, mikrofon veya arka plan ses testi değildir.
+`pnpm db:push` yerel PTT geliştirmesi için gerekli değildir. Web önizlemesi arayüz/demo davranışını gösterir; gerçek UDP, mikrofon veya Android servis davranışını kanıtlamaz.
 
-Android yerel özellikleri için `modules/vox-radio` içeren özel development build ve iki gerçek Android cihaz gerekir. Expo Go'da native modül bulunmaz. Bu Sandbox'ta Android SDK/Gradle/adb olmadığı için Android derlemesi, Kotlin/JUnit testleri veya saha iletişimi doğrulanmamıştır; APK/çalışıyor iddiası yoktur. Cihaz adımları `docs/field-test.md` içindedir.
+## Kanal ve güvenlik
 
-## İlk kanal kurulumu
+Ayarlar'da istasyon kimliği, multicast adresi (`239.255.42.1`), port (`42190`), kanal ve ortak anahtar ayarlanır. Anahtar en az 32 UTF‑8 bayt olmalıdır. Android'de SecureStore üzerinden saklanır. QR ve kopyalama kodu anahtarı açıkça içerir; kodu yalnız güvenilir istasyonlarla paylaşın.
 
-Ayarlar'da istasyon adı, 1–32 UTF‑8 baytlık istasyon kimliği, multicast adresi (`239.255.42.1`), UDP portu (`42190`), kanal (arayüzde 1–8) ve iki cihazda aynı olacak en az 32 UTF‑8 baytlık ortak anahtar girilir. Android'de anahtar SecureStore'da tutulur. Anahtarı cihazlar arasında güvenli, bant dışı bir yöntemle paylaşın.
+Şifreleme kapalıyken paketler v2 + HMAC ile taşınır. İsteğe bağlı AES-GCM açıldığında v3 kullanılır. Bütün eşler aynı kipi seçmelidir. HMAC tek başına içeriği gizlemez. Ses gerçek Opus değildir; 16 kHz mono PCM16, 20 ms/640 bayt ve yaklaşık 256 kbit/s ham hız kullanır.
 
-Wire protokolü v2'dir; eski v1 eşlerle uyumlu değildir. PTT ses profili sıkıştırmasız 16 kHz mono PCM16, 20 ms/640 bayt çerçevelerdir; bu gerçek Opus değildir. HMAC-SHA256 paketin bütünlüğünü ve ortak anahtarı bilen bir eşten gelişini doğrular, **içeriği şifrelemez**. Sıra tekrar pencereleri bellekte/sınırlı sayıda akışta tutulur; timestamp yaşı denetimi veya kalıcı replay defteri yoktur. Yerel ağdaki trafik şifreli/gizli kabul edilmemelidir.
+## Harita ve konum
 
-Native Android'de PTT/metin/konum UDP multicast üzerinden eşlere gönderilir. Web/Expo Go demo eylemleri yalnızca yerel görünümü değiştirir ve ağdan yayın yapmaz.
+Arazi sekmesi Andırın merkezi (37.57639, 36.35056) çevresinde çevrimiçi OpenTopoMap karolarını gösterir. Karolar toplu indirilmez; çevrimdışı görünürlük garantisi yoktur. Konum yalnızca kullanıcı düğmesine bastığında foreground'da alınır. Arka plan konum takibi yapılmaz.
 
-## Arazi haritası ve konum
+## Android doğrulama sınırı
 
-Harita Andırın merkezinde (37.57639, 36.35056) OpenTopoMap topoğrafik karolarını gösterir. Karolar internet ister; toplu çevrimdışı indirme yapılmaz. Atıf harita üzerinde ve altında görünür: © OpenStreetMap katkıcıları, SRTM ve © OpenTopoMap (CC BY-SA 3.0). Konum yalnızca kullanıcı düğmeye bastığında foreground'da alınır; GPS ve LAN telsiz akışı haritadan bağımsızdır.
-
-## Kaynaklar
-
-- `requirements.md`: ürün davranışı, sınırlar ve kabul kapsamı.
-- `architecture.md`: protokol v2, bileşenler ve Android yaşam döngüsü.
-- `docs/references.md`: harita ve platform kaynakları.
-- `docs/field-test.md`: iki cihazlı Android saha kontrol formu; henüz doldurulmadı/doğrulanmadı.
+Native özellikler için `modules/vox-radio` içeren özel Android development build ve gerçek cihazlar gerekir. Bu Sandbox'ta Android SDK/Gradle/adb bulunmadığından native derleme, Kotlin/JUnit ve saha iletişimi doğrulanmış değildir. İki cihazlı adımlar [`docs/field-test.md`](docs/field-test.md) içindedir.
 
 Andırın VOX yaşam güvenliği sertifikalı telsiz değildir. Kritik iletişimde onaylı yedek bir iletişim aracı kullanın.

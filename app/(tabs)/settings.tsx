@@ -1,10 +1,27 @@
 import { Ionicons } from "@expo/vector-icons";
-import { useState } from "react";
-import { KeyboardAvoidingView, Platform, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from "react-native";
+import * as Clipboard from "expo-clipboard";
+import { useMemo, useState } from "react";
+import { KeyboardAvoidingView, Platform, Pressable, ScrollView, StyleSheet, Switch, Text, TextInput, View } from "react-native";
+import QRCode from "react-native-qrcode-svg";
+import { utf8ToBytes } from "@noble/hashes/utils";
 
 import { Eyebrow, Panel, PrimaryButton, Screen, ScreenTitle, Toast } from "@/components/vox/ui";
+import { FieldTopBar, InfoModal } from "@/components/vox/field-chrome";
 import { Vox } from "@/constants/vox-theme";
 import { isValidMulticastAddress, useRadio } from "@/lib/radio-context";
+
+const CONFIG_FORMAT = "andirinvox-channel-config";
+const MAX_QR_CHARS = 1800;
+
+type SharedConfig = {
+  format: typeof CONFIG_FORMAT;
+  version: 1;
+  group: string;
+  port: number;
+  channel: number;
+  secret: string;
+  encryptionEnabled: boolean;
+};
 
 function Field({ label, value, onChangeText, placeholder, keyboardType, secureTextEntry, autoCapitalize = "none", editable = true, right }: {
   label: string;
@@ -21,18 +38,7 @@ function Field({ label, value, onChangeText, placeholder, keyboardType, secureTe
     <View style={styles.fieldWrap}>
       <Text style={styles.fieldLabel}>{label}</Text>
       <View style={styles.inputShell}>
-        <TextInput
-          value={value}
-          onChangeText={onChangeText}
-          placeholder={placeholder}
-          placeholderTextColor={Vox.dim}
-          keyboardType={keyboardType}
-          secureTextEntry={secureTextEntry}
-          autoCapitalize={autoCapitalize}
-          autoCorrect={false}
-          editable={editable}
-          style={styles.input}
-        />
+        <TextInput value={value} onChangeText={onChangeText} placeholder={placeholder} placeholderTextColor={Vox.dim} keyboardType={keyboardType} secureTextEntry={secureTextEntry} autoCapitalize={autoCapitalize} autoCorrect={false} editable={editable} style={styles.input} />
         {right}
       </View>
     </View>
@@ -42,143 +48,208 @@ function Field({ label, value, onChangeText, placeholder, keyboardType, secureTe
 export default function SettingsScreen() {
   const radio = useRadio();
   const { settings, channelSecret } = radio;
-  const formKey = JSON.stringify([settings.alias, settings.stationId, settings.group, settings.port, settings.channel, channelSecret]);
+  const formKey = JSON.stringify([settings.alias, settings.stationId, settings.group, settings.port, settings.channel, settings.encryptionEnabled, channelSecret]);
   return <SettingsForm key={formKey} radio={radio} />;
 }
 
 function SettingsForm({ radio }: { radio: ReturnType<typeof useRadio> }) {
-  const { settings, channelSecret, saveSettings, connected, nativeAvailable, connectionMode, connect, disconnect, toast, dismissToast, showToast } = radio;
+  const { settings, channelSecret, saveSettings, connected, nativeAvailable, connectionMode, connect, disconnect, toast, dismissToast, showToast, stations, pttState } = radio;
   const [alias, setAlias] = useState(settings.alias);
   const [stationId, setStationId] = useState(settings.stationId);
   const [group, setGroup] = useState(settings.group);
   const [port, setPort] = useState(String(settings.port));
   const [channel, setChannel] = useState(settings.channel);
   const [secret, setSecret] = useState(channelSecret);
+  const [encryptionEnabled, setEncryptionEnabled] = useState(settings.encryptionEnabled);
   const [showSecret, setShowSecret] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [showQR, setShowQR] = useState(false);
+  const [importText, setImportText] = useState("");
+  const [infoOpen, setInfoOpen] = useState(false);
 
-  const groupValid = isValidMulticastAddress(group);
   const locked = connected;
+  const groupValid = isValidMulticastAddress(group);
+  const portNumber = Number(port);
+  const shareCode = useMemo(() => JSON.stringify({
+    format: CONFIG_FORMAT,
+    version: 1,
+    group,
+    port: portNumber,
+    channel,
+    secret,
+    encryptionEnabled,
+  } satisfies SharedConfig), [group, portNumber, channel, secret, encryptionEnabled]);
+
   const handleSave = async () => {
-    if (connected) { showToast("Önce oturumu kapatıp ağ ayarlarını değiştirin."); return; }
+    if (connected) { showToast("Önce oturumu kapatın."); return; }
     setSaving(true);
     try {
-      const next = { alias, stationId, group, port: Number(port), channel };
-      await saveSettings(next, secret);
+      await saveSettings({ alias, stationId, group, port: portNumber, channel, encryptionEnabled }, secret);
     } finally { setSaving(false); }
+  };
+
+  const handleCopy = async () => {
+    try {
+      await Clipboard.setStringAsync(shareCode);
+      showToast("Yapılandırma kodu kopyalandı.");
+    } catch { showToast("Kod panoya kopyalanamadı."); }
+  };
+
+  const handleImport = () => {
+    if (connected) { showToast("Önce oturumu kapatın."); return; }
+    try {
+      const parsed: unknown = JSON.parse(importText);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("JSON nesnesi bekleniyor.");
+      const value = parsed as Partial<SharedConfig>;
+      if (value.format !== CONFIG_FORMAT || value.version !== 1) throw new Error("Andırın VOX yapılandırma kodu değil.");
+      if (typeof value.group !== "string" || !isValidMulticastAddress(value.group)) throw new Error("Multicast grubu geçersiz.");
+      if (typeof value.port !== "number" || !Number.isInteger(value.port) || value.port < 1024 || value.port > 65535) throw new Error("Port 1024–65535 olmalı.");
+      if (typeof value.channel !== "number" || ![1, 2, 3, 4, 5, 6, 7, 8].includes(value.channel)) throw new Error("Kanal 1–8 olmalı.");
+      if (typeof value.secret !== "string" || (value.secret.trim().length > 0 && utf8ToBytes(value.secret.trim()).length < 32)) throw new Error("Anahtar boş veya en az 32 UTF-8 bayt olmalı.");
+      if (typeof value.encryptionEnabled !== "boolean") throw new Error("Şifreleme seçeneği eksik veya geçersiz.");
+
+      setGroup(value.group);
+      setPort(String(value.port));
+      setChannel(value.channel);
+      setSecret(value.secret);
+      setEncryptionEnabled(value.encryptionEnabled);
+      setImportText("");
+      setShowQR(false);
+      showToast("Kod yüklendi. Bağlantı başlamadı; kaydedin.");
+    } catch (error) {
+      showToast(error instanceof Error ? `İçe aktarma başarısız: ${error.message}` : "İçe aktarma başarısız; kodu kontrol edin.");
+    }
   };
 
   return (
     <Screen>
       <KeyboardAvoidingView style={{ flex: 1 }} behavior={Platform.OS === "ios" ? "padding" : undefined}>
         <ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={styles.scrollContent} keyboardShouldPersistTaps="handled">
-          <ScreenTitle title="Ayarlar" subtitle="İstasyon kimliği · LAN · kanal güvenliği" icon="options-outline" />
+          <FieldTopBar callSign={stationId} channel={channel} connected={connected} mode={connectionMode} state={pttState} infoTitle="Ağ bilgisi" infoItems={["Multicast ve AP isolation durumu cihazdan doğrulanmıyor.", "Eş telemetrisi yalnızca yerel oturumda alınan istasyonlardan sayılır.", "Görülen aktif eş sayısı eksik olabilir."]} />
+          <ScreenTitle title="Ayarlar" subtitle="İstasyon · LAN · güvenlik" icon="options-outline" />
 
           <View style={styles.runtimeBanner}>
             <View style={[styles.runtimeDot, nativeAvailable && styles.runtimeDotOn]} />
             <View style={{ flex: 1 }}>
-              <Text style={styles.runtimeTitle}>{nativeAvailable ? "Android yerel modül bulundu" : "Önizleme ortamı"}</Text>
-              <Text style={styles.runtimeSub}>{nativeAvailable ? "Özel native build gerekir; bu cihazda bağlantı için izinler istenir." : "Web/Expo Go gerçek UDP, mikrofon PTT veya background servis sunmaz."}</Text>
+              <Text style={styles.runtimeTitle}>{nativeAvailable ? "Yerel modül hazır" : "Önizleme ortamı"}</Text>
+              <Text style={styles.runtimeSub}>{nativeAvailable ? "LAN için özel native build gerekir." : "Web/Expo Go gerçek UDP veya arka plan PTT sunmaz."}</Text>
             </View>
-            <Text style={styles.runtimeTag}>{connectionMode === "native" ? "NATIVE" : connectionMode === "demo" ? "DEMO" : "STANDBY"}</Text>
+            <Text style={styles.runtimeTag}>{connectionMode === "native" ? "LAN" : connectionMode === "demo" ? "DEMO" : "KAPALI"}</Text>
           </View>
 
           <Panel style={styles.panel}>
-            <View style={styles.panelHeader}><View><Eyebrow>İSTASYON PROFİLİ</Eyebrow><Text style={styles.panelTitle}>Çağrı kimliği</Text></View><Ionicons name="person-circle-outline" size={24} color={Vox.cyan} /></View>
+            <View style={styles.panelHeader}><View><Eyebrow>İSTASYON</Eyebrow><Text style={styles.panelTitle}>Çağrı kimliği</Text></View><Ionicons name="person-circle-outline" size={23} color={Vox.cyan} /></View>
             <Field label="İSTASYON ADI" value={alias} onChangeText={setAlias} placeholder="Andırın İstasyonu" editable={!locked} autoCapitalize="words" />
             <Field label="İSTASYON ID" value={stationId} onChangeText={setStationId} placeholder="AV-XXXXX" editable={!locked} autoCapitalize="characters" />
-            <Text style={styles.helper}>Ad ve kimlik, yerel paketlerde görünür. Kişisel/hassas bilgi kullanmayın.</Text>
+            <Text style={styles.helper}>Kimlik ağda görünür; kişisel bilgi kullanmayın.</Text>
           </Panel>
 
           <Panel style={styles.panel}>
-            <View style={styles.panelHeader}><View><Eyebrow>AĞ TAŞIMASI</Eyebrow><Text style={styles.panelTitle}>LAN / UDP multicast</Text></View><Ionicons name="git-network-outline" size={22} color={Vox.cyan} /></View>
+            <View style={styles.panelHeader}><View><Eyebrow>AĞ</Eyebrow><Text style={styles.panelTitle}>LAN / UDP multicast</Text></View><Ionicons name="git-network-outline" size={22} color={Vox.cyan} /></View>
             <Field label="MULTICAST GRUBU" value={group} onChangeText={setGroup} placeholder="239.255.42.1" editable={!locked} />
-            {!groupValid ? <Text style={styles.validation}>IPv4 multicast grubu 224.0.0.0–239.255.255.255 olmalı.</Text> : null}
+            {!groupValid ? <Text style={styles.validation}>224.0.0.0–239.255.255.255 aralığı gerekli.</Text> : null}
             <Field label="UDP PORTU" value={port} onChangeText={(value) => setPort(value.replace(/[^0-9]/g, "").slice(0, 5))} placeholder="42190" keyboardType="numeric" editable={!locked} />
             <View style={styles.fieldWrap}>
-              <Text style={styles.fieldLabel}>KANAL NUMARASI</Text>
-              <View style={styles.channels}>{[1, 2, 3, 4, 5, 6, 7, 8].map((item) => (
-                <Pressable key={item} disabled={locked} onPress={() => setChannel(item)} style={[styles.channelChip, channel === item && styles.channelChipSelected, locked && { opacity: 0.5 }]}>
-                  <Text style={[styles.channelChipText, channel === item && styles.channelChipTextSelected]}>{String(item).padStart(2, "0")}</Text>
-                </Pressable>
-              ))}</View>
+              <Text style={styles.fieldLabel}>KANAL</Text>
+              <View style={styles.channels}>{[1, 2, 3, 4, 5, 6, 7, 8].map((item) => <Pressable key={item} disabled={locked} onPress={() => setChannel(item)} style={[styles.channelChip, channel === item && styles.channelChipSelected, locked && styles.disabled]}><Text style={[styles.channelChipText, channel === item && styles.channelChipTextSelected]}>{String(item).padStart(2, "0")}</Text></Pressable>)}</View>
             </View>
-            <View style={styles.networkNotice}><Ionicons name="wifi-outline" size={16} color={Vox.amber} /><Text style={styles.noticeText}>Tüm istasyonlarda grup, port ve kanal aynı olmalı. Erişim noktası istemci yalıtımı (AP isolation) çoklu yayını engelleyebilir. Multicast çalışmazsa ağ yöneticisi onayıyla broadcast/relay gerekir.</Text></View>
+            <View style={styles.diagnosticBox}>
+              <DiagnosticRow label="Multicast" value="Doğrulanmadı" />
+              <DiagnosticRow label="AP isolation" value="Doğrulanmadı" />
+              <DiagnosticRow label="Görülen eş" value={connectionMode === "native" && connected && stations.length > 0 ? `${stations.length} · eksik olabilir` : "Telemetri yok"} />
+              <Text style={styles.helper}>Eş sayısı eksik olabilir; ağ/AP durumu cihazda doğrulanmıyor.</Text>
+            </View>
           </Panel>
 
           <Panel style={styles.panel}>
-            <View style={styles.panelHeader}><View><Eyebrow>PAKET DOĞRULAMA</Eyebrow><Text style={styles.panelTitle}>Ortak HMAC anahtarı</Text></View><Ionicons name="shield-checkmark-outline" size={22} color={Vox.lime} /></View>
-            <Field
-              label="KANAL ANAHTARI / EN AZ 32 UTF-8 BAYT"
-              value={secret}
-              onChangeText={setSecret}
-              placeholder="Tüm izinli istasyonlarda aynı gizli değer"
-              secureTextEntry={!showSecret}
-              editable={!locked}
-              right={<Pressable accessibilityRole="button" accessibilityLabel={showSecret ? "Anahtarı gizle" : "Anahtarı göster"} onPress={() => setShowSecret((shown) => !shown)} style={styles.eyeButton}><Ionicons name={showSecret ? "eye-off-outline" : "eye-outline"} size={18} color={Vox.muted} /></Pressable>}
-            />
-            <View style={styles.securityNotice}><Ionicons name="lock-closed-outline" size={16} color={Vox.cyan} /><Text style={styles.securityText}>Anahtar Android Keystore destekli SecureStore’da tutulur ve tüm eş istasyonlarda eşleşmelidir. HMAC paket bütünlüğünü/doğruluğunu sağlar; ses ve metin içeriğini şifrelemez. Bu prototipte anahtar rotasyonu yoktur.</Text></View>
-            <Text style={styles.helper}>Anahtar boşsa gerçek Android oturumu başlatılmaz. Önizleme anahtarı Web’de yalnızca bellekte tutulur.</Text>
+            <View style={styles.panelHeader}><View><Eyebrow>GÜVENLİK</Eyebrow><Text style={styles.panelTitle}>Kanal anahtarı</Text></View><Ionicons name="shield-checkmark-outline" size={22} color={Vox.lime} /></View>
+            <Field label="ORTAK ANAHTAR · EN AZ 32 UTF-8 BAYT" value={secret} onChangeText={setSecret} placeholder="İzinli istasyonlarda aynı olmalı" secureTextEntry={!showSecret} editable={!locked} right={<Pressable accessibilityRole="button" accessibilityLabel={showSecret ? "Anahtarı gizle" : "Anahtarı göster"} onPress={() => setShowSecret((shown) => !shown)} style={styles.eyeButton}><Ionicons name={showSecret ? "eye-off-outline" : "eye-outline"} size={18} color={Vox.muted} /></Pressable>} />
+            <View style={styles.switchRow}>
+              <View style={{ flex: 1 }}><Text style={styles.switchTitle}>AES-GCM şifreleme</Text><Text style={styles.switchSub}>{encryptionEnabled ? "Açık · tüm eşlerde gerekli" : "Kapalı · isteğe bağlı"}</Text></View>
+              <Switch value={encryptionEnabled} onValueChange={setEncryptionEnabled} disabled={locked} trackColor={{ false: Vox.border, true: `${Vox.cyan}88` }} thumbColor={encryptionEnabled ? Vox.cyan : Vox.muted} />
+              <Pressable accessibilityRole="button" accessibilityLabel="Şifreleme hakkında bilgi" onPress={() => setInfoOpen(true)} style={styles.infoButton}><Ionicons name="information-circle-outline" size={20} color={Vox.muted} /></Pressable>
+            </View>
+            <Text style={styles.helper}>Anahtar SecureStore’a kaydedilir; Web önizlemesinde bellekte kalır.</Text>
+          </Panel>
+
+          <Panel style={styles.panel}>
+            <View style={styles.panelHeader}><View><Eyebrow>PAYLAŞIM</Eyebrow><Text style={styles.panelTitle}>Kanal yapılandırması</Text></View><Ionicons name="qr-code-outline" size={22} color={Vox.cyan} /></View>
+            <Text style={styles.helper}>Kod grup, port, kanal, gizli anahtar ve şifreleme kipini içerir.</Text>
+            <View style={styles.actionRow}>
+              <CompactButton label="QR göster" icon="qr-code-outline" onPress={() => setShowQR((shown) => !shown)} />
+              <CompactButton label="Kodu kopyala" icon="copy-outline" onPress={() => void handleCopy()} />
+            </View>
+            {showQR ? <View style={styles.qrWrap}>{shareCode.length <= MAX_QR_CHARS ? <QRCode value={shareCode} size={190} backgroundColor="#FFFFFF" color="#111111" /> : <Text style={styles.validation}>Kod QR için çok uzun; kopyalamayı kullanın.</Text>}</View> : null}
+            <View style={styles.warningBox}><Ionicons name="warning-outline" size={15} color={Vox.amber} /><Text style={styles.warningText}>QR/kod anahtarı açıkça içerir. Gören veya tarayan herkes okuyabilir.</Text></View>
+            <Text style={styles.fieldLabel}>KODU YAPIŞTIRARAK İÇE AKTAR</Text>
+            <TextInput value={importText} onChangeText={setImportText} editable={!locked} multiline placeholder="JSON kodunu buraya yapıştırın" placeholderTextColor={Vox.dim} autoCapitalize="none" autoCorrect={false} style={[styles.importInput, locked && styles.disabled]} />
+            <CompactButton label="Doğrula ve yükle" icon="download-outline" onPress={handleImport} disabled={locked || !importText.trim()} />
+            <Text style={styles.helper}>Yükleme yalnızca formu doldurur. Bağlantı başlamaz; kaydetmeniz gerekir.</Text>
           </Panel>
 
           <PrimaryButton title={saving ? "KAYDEDİLİYOR…" : "AYARLARI GÜVENLİ KAYDET"} onPress={() => void handleSave()} icon="save-outline" loading={saving} disabled={locked} />
           <Pressable accessibilityRole="button" onPress={() => void (connected ? disconnect() : connect())} style={[styles.sessionButton, connected && styles.sessionButtonOn]}>
             <Ionicons name={connected ? "power" : "radio-outline"} size={17} color={connected ? Vox.coral : Vox.cyan} />
-            <Text style={[styles.sessionButtonText, connected && { color: Vox.coral }]}>{connected ? "RADYO OTURUMUNU KAPAT" : nativeAvailable ? "RADYO OTURUMUNU BAŞLAT" : "YEREL ÖNİZLEMEYİ BAŞLAT"}</Text>
+            <Text style={[styles.sessionButtonText, connected && { color: Vox.coral }]}>{connected ? "OTURUMU KAPAT" : nativeAvailable ? "RADYO OTURUMUNU BAŞLAT" : "ÖNİZLEMEYİ BAŞLAT"}</Text>
           </Pressable>
-
-          <Panel style={styles.fieldChecklist}>
-            <Eyebrow>SAHA ÖNCESİ</Eyebrow>
-            <ChecklistItem text="En az iki Android istasyonuna aynı yapılandırmayı girin." />
-            <ChecklistItem text="Telefonlar aynı Wi‑Fi/hotspot’ta, AP isolation kapalı olmalı." />
-            <ChecklistItem text="Pil optimizasyonu/arka plan kısıtları cihaz üreticisine göre kontrol edilmeli." />
-            <ChecklistItem text="Özel PTT tuşu cihaz modelinde ayrıca doğrulanmalı." />
-            <ChecklistItem text="Harita karoları internet ister; çevrimdışı harita garantisi yoktur." />
-          </Panel>
-          <Text style={styles.buildFoot}>Andırın VOX · prototip / Android SDK ve saha cihazı testleri tamamlanmadan kritik iletişim için kullanmayın.</Text>
+          <Text style={styles.buildFoot}>Andırın VOX · prototip. Saha doğrulaması olmadan kritik iletişimde kullanmayın.</Text>
         </ScrollView>
       </KeyboardAvoidingView>
+      <InfoModal visible={infoOpen} title="AES-GCM şifreleme" items={["Bu özellik isteğe bağlıdır; bütün eşler aynı anda etkinleştirmelidir.", "Şifreleme kipleri uyuşmazsa istasyonlar haberleşemez.", "Kimliği doğrulanmış AES-GCM ve HMAC kullanılır.", "QR/kod içindeki anahtarı gören veya tarayan herkes okuyabilir."]} onClose={() => setInfoOpen(false)} />
       <Toast message={toast} onDismiss={dismissToast} />
     </Screen>
   );
 }
 
-function ChecklistItem({ text }: { text: string }) {
-  return <View style={styles.checkRow}><Ionicons name="checkmark-circle-outline" size={15} color={Vox.green} /><Text style={styles.checkText}>{text}</Text></View>;
+function DiagnosticRow({ label, value }: { label: string; value: string }) {
+  return <View style={styles.diagnosticRow}><Text style={styles.diagnosticLabel}>{label}</Text><Text style={styles.diagnosticValue}>{value}</Text></View>;
+}
+
+function CompactButton({ label, icon, onPress, disabled = false }: { label: string; icon: keyof typeof Ionicons.glyphMap; onPress: () => void; disabled?: boolean }) {
+  return <Pressable accessibilityRole="button" disabled={disabled} onPress={onPress} style={[styles.compactButton, disabled && styles.disabled]}><Ionicons name={icon} size={15} color={Vox.cyan} /><Text style={styles.compactButtonText}>{label}</Text></Pressable>;
 }
 
 const styles = StyleSheet.create({
-  scrollContent: { gap: 13, paddingBottom: 24 },
-  runtimeBanner: { minHeight: 64, padding: 12, flexDirection: "row", alignItems: "center", gap: 9, borderRadius: 14, borderWidth: 1, borderColor: Vox.border, backgroundColor: Vox.surface },
-  runtimeDot: { width: 9, height: 9, borderRadius: 5, backgroundColor: Vox.amber },
+  scrollContent: { gap: 12, paddingBottom: 24 },
+  runtimeBanner: { minHeight: 58, padding: 11, flexDirection: "row", alignItems: "center", gap: 9, borderRadius: 14, borderWidth: 1, borderColor: Vox.border, backgroundColor: Vox.surface },
+  runtimeDot: { width: 8, height: 8, borderRadius: 5, backgroundColor: Vox.amber },
   runtimeDotOn: { backgroundColor: Vox.green },
   runtimeTitle: { color: Vox.text, fontSize: 12, fontWeight: "800" },
-  runtimeSub: { color: Vox.muted, fontSize: 10, lineHeight: 14, marginTop: 3 },
-  runtimeTag: { color: Vox.cyan, fontSize: 8, fontWeight: "900", letterSpacing: 0.9 },
-  panel: { gap: 13 },
+  runtimeSub: { color: Vox.muted, fontSize: 10, lineHeight: 14, marginTop: 2 },
+  runtimeTag: { color: Vox.cyan, fontSize: 8, fontWeight: "900", letterSpacing: 0.8 },
+  panel: { gap: 11 },
   panelHeader: { flexDirection: "row", justifyContent: "space-between", alignItems: "center", marginBottom: 1 },
-  panelTitle: { color: Vox.text, fontSize: 16, fontWeight: "800", marginTop: 5 },
-  fieldWrap: { gap: 6 },
-  fieldLabel: { color: Vox.muted, fontSize: 9, fontWeight: "900", letterSpacing: 1 },
-  inputShell: { minHeight: 46, flexDirection: "row", alignItems: "center", borderRadius: 12, borderWidth: 1, borderColor: Vox.border, backgroundColor: Vox.background },
-  input: { flex: 1, minHeight: 44, color: Vox.text, paddingHorizontal: 12, fontSize: 13, fontVariant: ["tabular-nums"] },
-  eyeButton: { minWidth: 42, height: 44, alignItems: "center", justifyContent: "center" },
-  helper: { color: Vox.dim, fontSize: 9, lineHeight: 13, marginTop: -6 },
-  validation: { color: Vox.coral, fontSize: 10, fontWeight: "700", marginTop: -7 },
-  channels: { flexDirection: "row", gap: 7, flexWrap: "wrap" },
-  channelChip: { width: 39, height: 38, borderRadius: 11, borderColor: Vox.border, borderWidth: 1, backgroundColor: Vox.background, alignItems: "center", justifyContent: "center" },
+  panelTitle: { color: Vox.text, fontSize: 15, fontWeight: "800", marginTop: 4 },
+  fieldWrap: { gap: 5 },
+  fieldLabel: { color: Vox.muted, fontSize: 9, fontWeight: "900", letterSpacing: 0.8 },
+  inputShell: { minHeight: 44, flexDirection: "row", alignItems: "center", borderRadius: 11, borderWidth: 1, borderColor: Vox.border, backgroundColor: Vox.background },
+  input: { flex: 1, minHeight: 42, color: Vox.text, paddingHorizontal: 11, fontSize: 13, fontVariant: ["tabular-nums"] },
+  eyeButton: { minWidth: 40, height: 42, alignItems: "center", justifyContent: "center" },
+  helper: { color: Vox.dim, fontSize: 9, lineHeight: 13 },
+  validation: { color: Vox.coral, fontSize: 10, fontWeight: "700" },
+  channels: { flexDirection: "row", gap: 6, flexWrap: "wrap" },
+  channelChip: { width: 38, height: 36, borderRadius: 10, borderColor: Vox.border, borderWidth: 1, backgroundColor: Vox.background, alignItems: "center", justifyContent: "center" },
   channelChipSelected: { borderColor: Vox.cyan, backgroundColor: `${Vox.cyan}18` },
-  channelChipText: { color: Vox.muted, fontSize: 11, fontWeight: "800" },
+  channelChipText: { color: Vox.muted, fontSize: 10, fontWeight: "800" },
   channelChipTextSelected: { color: Vox.cyan },
-  networkNotice: { flexDirection: "row", alignItems: "flex-start", gap: 8, padding: 10, borderRadius: 11, backgroundColor: "#F4B85B0D", borderColor: "#F4B85B44", borderWidth: 1 },
-  noticeText: { color: Vox.amber, fontSize: 10, lineHeight: 14, fontWeight: "600", flex: 1 },
-  securityNotice: { flexDirection: "row", alignItems: "flex-start", gap: 8, padding: 10, borderRadius: 11, backgroundColor: "#37E6D00A", borderColor: "#37E6D033", borderWidth: 1 },
-  securityText: { color: Vox.muted, fontSize: 10, lineHeight: 14, fontWeight: "600", flex: 1 },
-  sessionButton: { minHeight: 48, flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 8, borderRadius: 13, borderWidth: 1, borderColor: Vox.border, backgroundColor: Vox.surface },
+  disabled: { opacity: 0.5 },
+  diagnosticBox: { gap: 6, padding: 9, borderRadius: 11, borderWidth: 1, borderColor: Vox.border, backgroundColor: Vox.background },
+  diagnosticRow: { flexDirection: "row", justifyContent: "space-between", gap: 8 },
+  diagnosticLabel: { color: Vox.muted, fontSize: 10, fontWeight: "700" },
+  diagnosticValue: { color: Vox.amber, fontSize: 10, fontWeight: "800" },
+  switchRow: { minHeight: 48, flexDirection: "row", alignItems: "center", gap: 8, paddingHorizontal: 10, borderWidth: 1, borderColor: Vox.border, borderRadius: 12, backgroundColor: Vox.background },
+  switchTitle: { color: Vox.text, fontSize: 12, fontWeight: "800" },
+  switchSub: { color: Vox.muted, fontSize: 9, marginTop: 2 },
+  infoButton: { width: 28, height: 36, alignItems: "center", justifyContent: "center" },
+  actionRow: { flexDirection: "row", gap: 8 },
+  compactButton: { minHeight: 40, flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 7, paddingHorizontal: 12, borderWidth: 1, borderColor: Vox.border, borderRadius: 11, backgroundColor: Vox.background },
+  compactButtonText: { color: Vox.cyan, fontSize: 10, fontWeight: "800" },
+  qrWrap: { padding: 14, alignItems: "center", backgroundColor: "#FFFFFF", borderRadius: 13 },
+  warningBox: { flexDirection: "row", alignItems: "flex-start", gap: 7, padding: 9, borderRadius: 10, backgroundColor: "#F4B85B0D", borderColor: "#F4B85B44", borderWidth: 1 },
+  warningText: { flex: 1, color: Vox.amber, fontSize: 10, lineHeight: 14, fontWeight: "600" },
+  importInput: { minHeight: 84, maxHeight: 150, borderWidth: 1, borderColor: Vox.border, borderRadius: 11, backgroundColor: Vox.background, color: Vox.text, padding: 10, fontSize: 11, textAlignVertical: "top" },
+  sessionButton: { minHeight: 46, flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 8, borderRadius: 13, borderWidth: 1, borderColor: Vox.border, backgroundColor: Vox.surface },
   sessionButtonOn: { borderColor: "#FF6B6355", backgroundColor: "#FF6B630D" },
-  sessionButtonText: { color: Vox.cyan, fontSize: 11, fontWeight: "900", letterSpacing: 0.65 },
-  fieldChecklist: { gap: 10 },
-  checkRow: { flexDirection: "row", alignItems: "flex-start", gap: 8 },
-  checkText: { color: Vox.muted, fontSize: 10, lineHeight: 14, flex: 1 },
+  sessionButtonText: { color: Vox.cyan, fontSize: 10, fontWeight: "900", letterSpacing: 0.5 },
   buildFoot: { textAlign: "center", color: Vox.dim, fontSize: 9, lineHeight: 13, paddingHorizontal: 10 },
 });

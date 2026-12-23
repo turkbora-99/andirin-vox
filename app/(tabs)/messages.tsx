@@ -1,10 +1,14 @@
 import { Ionicons } from "@expo/vector-icons";
-import { useMemo, useState } from "react";
+import { useFocusEffect } from "expo-router";
+import { useCallback, useMemo, useState } from "react";
 import { KeyboardAvoidingView, Platform, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from "react-native";
 
-import { Eyebrow, Screen, ScreenTitle, StatusPill, Toast } from "@/components/vox/ui";
+import { FieldTopBar } from "@/components/vox/field-chrome";
+import { Eyebrow, Screen, Toast } from "@/components/vox/ui";
 import { Vox } from "@/constants/vox-theme";
 import { formatCoordinates, useRadio } from "@/lib/radio-context";
+
+const QUICK_TEMPLATES = ["TAMAM", "BEKLEMEDE", "KONUMA GEÇ", "ACİL DURUM"] as const;
 
 function timeLabel(timestampMs: number) {
   try { return new Intl.DateTimeFormat("tr-TR", { hour: "2-digit", minute: "2-digit" }).format(timestampMs); }
@@ -13,49 +17,129 @@ function timeLabel(timestampMs: number) {
 
 export default function MessagesScreen() {
   const [draft, setDraft] = useState("");
-  const { messages, connected, connectionMode, settings, sendText, openLocation, copyLocation, toast, dismissToast } = useRadio();
+  const { messages, connected, connectionMode, settings, pttState, sendText, openLocation, copyLocation, toast, dismissToast, showToast, markMessagesRead } = useRadio();
   const orderedMessages = useMemo(() => [...messages].reverse(), [messages]);
 
+  useFocusEffect(useCallback(() => {
+    markMessagesRead();
+  }, [markMessagesRead]));
+
   const submit = () => {
-    if (!draft.trim()) return;
-    if (sendText(draft)) setDraft("");
+    const text = draft.trim();
+    if (!text) return;
+    try {
+      // Context-owned failures already produce a status toast; preserve the draft unless accepted.
+      if (sendText(text)) setDraft("");
+    } catch {
+      showToast("Mesaj gönderilemedi; taslak korundu.");
+    }
   };
 
   return (
     <Screen style={styles.screen}>
-      <ScreenTitle title="Mesajlar" subtitle="Kısa metin ve konum paketleri · kanal bazlı" icon="chatbubble-ellipses-outline" />
-      <View style={styles.connectionLine}>
-        <StatusPill state={connected ? "IDLE" : "WARNING"} label={connected ? connectionMode === "demo" ? "ÖNİZLEME" : "YEREL OTURUM AÇIK" : "OTURUM KAPALI"} />
-        <Text style={styles.channelText}>CH {String(settings.channel).padStart(2, "0")}</Text>
+      <FieldTopBar
+        callSign={settings.stationId}
+        channel={settings.channel}
+        connected={connected}
+        mode={connectionMode}
+        state={pttState}
+        infoTitle="Mesaj güvenliği"
+        infoItems={[
+          "HMAC, mesajın kaynağını doğrular ve paket bütünlüğünü denetler; içeriği gizlemez.",
+          "AES-GCM şifrelemesi isteğe bağlıdır ve Ayarlar’daki seçime bağlıdır.",
+          "Gerçek LAN mesajları için eş istasyonlarda aynı HMAC anahtarı ve kanal ayarları gerekir.",
+          "Önizleme (DEMO) mesajları başka cihazlara göndermez.",
+        ]}
+      />
+
+      <View style={styles.headingRow}>
+        <View style={styles.headingCopy}>
+          <Eyebrow>SAHA İLETİŞİMİ</Eyebrow>
+          <Text style={styles.title}>Mesajlar</Text>
+        </View>
+        <View style={styles.securityBadges}>
+          <View accessibilityLabel="HMAC: kimlik doğrulama ve bütünlük" style={styles.hmacBadge}>
+            <Ionicons name="shield-checkmark-outline" size={15} color={Vox.lime} />
+            <Text style={styles.hmacText}>HMAC · AUTH</Text>
+          </View>
+          <View accessibilityLabel={`AES-GCM şifreleme ${settings.encryptionEnabled ? "açık" : "kapalı"}`} style={styles.aesBadge}>
+            <Ionicons name={settings.encryptionEnabled ? "lock-closed-outline" : "lock-open-outline"} size={13} color={Vox.muted} />
+            <Text style={styles.aesText}>AES-GCM {settings.encryptionEnabled ? "AÇIK" : "KAPALI"}</Text>
+          </View>
+        </View>
       </View>
-      {connectionMode === "demo" ? <View style={styles.demoNote}><Ionicons name="information-circle-outline" size={15} color={Vox.amber} /><Text style={styles.demoText}>Demo mesajları başka cihazlara gönderilmez.</Text></View> : null}
+
+      {connectionMode === "demo" ? (
+        <View style={styles.demoNote}>
+          <Ionicons name="information-circle-outline" size={17} color={Vox.amber} />
+          <Text style={styles.demoText}>DEMO · Mesajlar yalnızca bu önizlemede kalır.</Text>
+        </View>
+      ) : null}
+
+      <View style={styles.templateSection}>
+        <View style={styles.templateHeader}>
+          <Eyebrow>HIZLI ŞABLONLAR</Eyebrow>
+          <Text style={styles.templateHint}>Taslağa ekle</Text>
+        </View>
+        <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.templateList} keyboardShouldPersistTaps="handled">
+          {QUICK_TEMPLATES.map((template) => (
+            <Pressable
+              key={template}
+              accessibilityRole="button"
+              accessibilityLabel={`Şablonu mesaja ekle: ${template}`}
+              accessibilityHint="Mesaj taslağına ekler; kendiliğinden göndermez."
+              onPress={() => setDraft(template.slice(0, 180))}
+              style={({ pressed }) => [styles.templateButton, pressed && styles.pressed]}
+            >
+              <Text style={styles.templateText}>{template}</Text>
+            </Pressable>
+          ))}
+        </ScrollView>
+      </View>
 
       <KeyboardAvoidingView style={styles.body} behavior={Platform.OS === "ios" ? "padding" : undefined} keyboardVerticalOffset={90}>
         <ScrollView style={styles.messageList} contentContainerStyle={[styles.messageContent, orderedMessages.length === 0 && styles.emptyContent]} keyboardShouldPersistTaps="handled">
           {orderedMessages.length === 0 ? (
             <View style={styles.emptyState}>
-              <View style={styles.emptyIcon}><Ionicons name="radio-outline" size={26} color={Vox.cyan} /></View>
-              <Eyebrow>HMAC DOĞRULAMALI / HAZIR</Eyebrow>
+              <View style={styles.emptyIcon}><Ionicons name="chatbubble-ellipses-outline" size={25} color={Vox.cyan} /></View>
               <Text style={styles.emptyTitle}>Henüz mesaj yok</Text>
-              <Text style={styles.emptyText}>Kısa metinler ve kullanıcı isteğiyle paylaşılan koordinatlar, aynı LAN oturumundaki istasyonlara gönderilir.</Text>
+              <Text style={styles.emptyText}>Kanal mesajları ve paylaşılan koordinatlar burada görünür.</Text>
             </View>
           ) : orderedMessages.map((message) => (
             <View key={message.id} style={[styles.messageRow, message.local && styles.messageRowLocal]}>
               <View style={[styles.avatar, message.local && styles.avatarLocal]}><Text style={styles.avatarText}>{message.local ? "S" : message.senderName.slice(0, 1).toUpperCase()}</Text></View>
               <View style={[styles.bubble, message.local && styles.bubbleLocal]}>
                 <View style={styles.bubbleHeader}>
-                  <Text style={styles.sender}>{message.local ? "SİZ / " + settings.alias : message.senderName}</Text>
+                  <Text numberOfLines={1} style={styles.sender}>{message.local ? `SİZ / ${settings.alias}` : message.senderName}</Text>
                   <Text style={styles.timestamp}>{timeLabel(message.timestampMs)}</Text>
                 </View>
                 <Text style={styles.messageText}>{message.text}</Text>
                 {message.location ? (
-                  <View style={styles.locationMessage}>
-                    <View style={styles.locationCoords}><Ionicons name="navigate" size={14} color={Vox.cyan} /><Text style={styles.coordinateText}>{formatCoordinates(message.location.latitude, message.location.longitude)}</Text></View>
+                  <View style={styles.locationCard}>
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityLabel={`Koordinatları haritada aç: ${formatCoordinates(message.location.latitude, message.location.longitude)}`}
+                      accessibilityHint="Harita uygulamasında açar."
+                      onPress={() => void openLocation(message.location!)}
+                      style={({ pressed }) => [styles.coordinateButton, pressed && styles.pressed]}
+                    >
+                      <Ionicons name="navigate" size={17} color={Vox.cyan} />
+                      <View style={styles.coordinateCopy}>
+                        <Text style={styles.coordinateText}>{formatCoordinates(message.location.latitude, message.location.longitude)}</Text>
+                        <Text style={styles.coordinateHint}>Haritada aç</Text>
+                      </View>
+                      <Ionicons name="open-outline" size={17} color={Vox.cyan} />
+                    </Pressable>
                     <Text style={styles.locationAccuracy}>Doğruluk ±{message.location.accuracyM == null ? "—" : `${Math.round(message.location.accuracyM)} m`}{message.location.altitudeM == null ? "" : ` · ${Math.round(message.location.altitudeM)} m rakım`}</Text>
-                    <View style={styles.locationActions}>
-                      <Pressable onPress={() => void copyLocation(message.location)} style={styles.smallAction}><Ionicons name="copy-outline" size={13} color={Vox.cyan} /><Text style={styles.smallActionText}>Kopyala</Text></Pressable>
-                      <Pressable onPress={() => void openLocation(message.location!)} style={styles.smallAction}><Ionicons name="map-outline" size={13} color={Vox.cyan} /><Text style={styles.smallActionText}>Haritada aç</Text></Pressable>
-                    </View>
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityLabel={`Koordinatları kopyala: ${formatCoordinates(message.location.latitude, message.location.longitude)}`}
+                      onPress={() => void copyLocation(message.location)}
+                      style={({ pressed }) => [styles.copyButton, pressed && styles.pressed]}
+                    >
+                      <Ionicons name="copy-outline" size={16} color={Vox.cyan} />
+                      <Text style={styles.copyButtonText}>Koordinatları kopyala</Text>
+                    </Pressable>
                   </View>
                 ) : null}
               </View>
@@ -64,7 +148,10 @@ export default function MessagesScreen() {
         </ScrollView>
 
         <View style={styles.composerPanel}>
-          <View style={styles.composerHeader}><Eyebrow>KISA MESAJ</Eyebrow><Text style={styles.counter}>{draft.length}/180</Text></View>
+          <View style={styles.composerHeader}>
+            <Eyebrow>YENİ MESAJ</Eyebrow>
+            <Text style={styles.counter}>{draft.length}/180</Text>
+          </View>
           <View style={styles.composerRow}>
             <TextInput
               accessibilityLabel="Mesaj metni"
@@ -74,17 +161,17 @@ export default function MessagesScreen() {
               placeholderTextColor={Vox.dim}
               multiline
               maxLength={180}
-              editable={connected}
+              editable
               returnKeyType="send"
               blurOnSubmit
               onSubmitEditing={submit}
               style={styles.input}
             />
-            <Pressable accessibilityRole="button" accessibilityLabel="Mesajı gönder" onPress={submit} disabled={!connected || !draft.trim()} style={[styles.sendButton, (!connected || !draft.trim()) && styles.sendDisabled]}>
-              <Ionicons name="arrow-up" size={21} color={Vox.background} />
+            <Pressable accessibilityRole="button" accessibilityLabel="Mesajı gönder" onPress={submit} disabled={!connected || !draft.trim()} style={({ pressed }) => [styles.sendButton, (!connected || !draft.trim()) && styles.sendDisabled, pressed && connected && !!draft.trim() && styles.pressed]}>
+              <Ionicons name="arrow-up" size={22} color={Vox.background} />
             </Pressable>
           </View>
-          <Text style={styles.composerFoot}>En çok 180 karakter · Kanal anahtarı mesaj bütünlüğünü doğrular, metni şifrelemez.</Text>
+          <Text style={styles.composerFoot}>En çok 180 karakter · HMAC doğrular, içeriği gizlemez.</Text>
         </View>
       </KeyboardAvoidingView>
       <Toast message={toast} onDismiss={dismissToast} />
@@ -93,43 +180,57 @@ export default function MessagesScreen() {
 }
 
 const styles = StyleSheet.create({
-  screen: { gap: 12 },
-  connectionLine: { flexDirection: "row", justifyContent: "space-between", alignItems: "center" },
-  channelText: { color: Vox.muted, fontSize: 10, fontWeight: "900", letterSpacing: 1.2 },
-  demoNote: { flexDirection: "row", gap: 7, alignItems: "center", borderRadius: 10, padding: 9, borderWidth: 1, borderColor: "#F4B85B55", backgroundColor: "#F4B85B0C" },
-  demoText: { color: Vox.amber, fontSize: 10, fontWeight: "600" },
-  body: { flex: 1, minHeight: 180, gap: 10 },
+  screen: { gap: 9 },
+  headingRow: { minHeight: 46, flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 },
+  headingCopy: { gap: 3 },
+  title: { color: Vox.text, fontSize: 22, lineHeight: 27, fontWeight: "800", letterSpacing: -0.4 },
+  securityBadges: { alignItems: "flex-end", gap: 5 },
+  hmacBadge: { minHeight: 29, flexDirection: "row", alignItems: "center", gap: 6, paddingHorizontal: 9, borderRadius: 9, borderWidth: 1, borderColor: `${Vox.lime}55`, backgroundColor: `${Vox.lime}10` },
+  hmacText: { color: Vox.lime, fontSize: 10, fontWeight: "900", letterSpacing: 0.4 },
+  aesBadge: { flexDirection: "row", alignItems: "center", gap: 5 },
+  aesText: { color: Vox.muted, fontSize: 9, fontWeight: "800", letterSpacing: 0.3 },
+  demoNote: { minHeight: 38, flexDirection: "row", gap: 8, alignItems: "center", borderRadius: 10, paddingHorizontal: 10, paddingVertical: 7, borderWidth: 1, borderColor: "#F4B85B55", backgroundColor: "#F4B85B0C" },
+  demoText: { color: Vox.amber, fontSize: 11, lineHeight: 15, fontWeight: "700", flex: 1 },
+  templateSection: { gap: 6 },
+  templateHeader: { flexDirection: "row", alignItems: "center", justifyContent: "space-between" },
+  templateHint: { color: Vox.dim, fontSize: 10, fontWeight: "600" },
+  templateList: { gap: 7, paddingRight: 4 },
+  templateButton: { minHeight: 42, justifyContent: "center", paddingHorizontal: 13, borderRadius: 12, borderWidth: 1, borderColor: Vox.border, backgroundColor: Vox.surface },
+  templateText: { color: Vox.text, fontSize: 12, fontWeight: "800", letterSpacing: 0.25 },
+  pressed: { opacity: 0.72 },
+  body: { flex: 1, minHeight: 180, gap: 9 },
   messageList: { flex: 1 },
-  messageContent: { paddingVertical: 8, gap: 12 },
+  messageContent: { paddingVertical: 6, gap: 11 },
   emptyContent: { flexGrow: 1, justifyContent: "center" },
-  emptyState: { alignItems: "center", paddingHorizontal: 24, gap: 10 },
-  emptyIcon: { width: 58, height: 58, borderRadius: 20, backgroundColor: Vox.surface, borderWidth: 1, borderColor: Vox.border, alignItems: "center", justifyContent: "center", marginBottom: 4 },
-  emptyTitle: { color: Vox.text, fontSize: 18, fontWeight: "800" },
-  emptyText: { color: Vox.muted, fontSize: 12, lineHeight: 18, textAlign: "center" },
+  emptyState: { alignItems: "center", paddingHorizontal: 22, gap: 9 },
+  emptyIcon: { width: 54, height: 54, borderRadius: 18, backgroundColor: Vox.surface, borderWidth: 1, borderColor: Vox.border, alignItems: "center", justifyContent: "center", marginBottom: 3 },
+  emptyTitle: { color: Vox.text, fontSize: 17, fontWeight: "800" },
+  emptyText: { color: Vox.muted, fontSize: 13, lineHeight: 19, textAlign: "center" },
   messageRow: { flexDirection: "row", alignItems: "flex-end", gap: 8 },
   messageRowLocal: { flexDirection: "row-reverse" },
-  avatar: { width: 29, height: 29, borderRadius: 11, backgroundColor: Vox.raised, borderWidth: 1, borderColor: Vox.border, alignItems: "center", justifyContent: "center" },
+  avatar: { width: 32, height: 32, borderRadius: 11, backgroundColor: Vox.raised, borderWidth: 1, borderColor: Vox.border, alignItems: "center", justifyContent: "center" },
   avatarLocal: { backgroundColor: `${Vox.cyan}22`, borderColor: `${Vox.cyan}55` },
-  avatarText: { color: Vox.text, fontSize: 10, fontWeight: "900" },
-  bubble: { maxWidth: "85%", minWidth: 100, backgroundColor: Vox.surface, borderRadius: 15, borderBottomLeftRadius: 4, borderWidth: 1, borderColor: Vox.border, padding: 11, gap: 6 },
+  avatarText: { color: Vox.text, fontSize: 11, fontWeight: "900" },
+  bubble: { maxWidth: "88%", minWidth: 110, backgroundColor: Vox.surface, borderRadius: 15, borderBottomLeftRadius: 4, borderWidth: 1, borderColor: Vox.border, padding: 11, gap: 7 },
   bubbleLocal: { backgroundColor: "#102729", borderColor: "#37E6D044", borderBottomLeftRadius: 15, borderBottomRightRadius: 4 },
-  bubbleHeader: { flexDirection: "row", justifyContent: "space-between", alignItems: "center", gap: 10 },
-  sender: { color: Vox.cyan, fontSize: 9, fontWeight: "900", letterSpacing: 0.4, flex: 1 },
-  timestamp: { color: Vox.dim, fontSize: 9, fontVariant: ["tabular-nums"] },
-  messageText: { color: Vox.text, fontSize: 13, lineHeight: 18 },
-  locationMessage: { borderTopColor: Vox.border, borderTopWidth: 1, marginTop: 3, paddingTop: 8, gap: 4 },
-  locationCoords: { flexDirection: "row", alignItems: "center", gap: 6 },
-  coordinateText: { color: Vox.cyan, fontSize: 13, fontWeight: "800", fontVariant: ["tabular-nums"] },
-  locationAccuracy: { color: Vox.muted, fontSize: 9 },
-  locationActions: { flexDirection: "row", gap: 14, marginTop: 4 },
-  smallAction: { flexDirection: "row", alignItems: "center", gap: 5 },
-  smallActionText: { color: Vox.cyan, fontSize: 10, fontWeight: "700" },
+  bubbleHeader: { flexDirection: "row", justifyContent: "space-between", alignItems: "center", gap: 9 },
+  sender: { color: Vox.cyan, fontSize: 10, fontWeight: "900", letterSpacing: 0.3, flex: 1 },
+  timestamp: { color: Vox.dim, fontSize: 10, fontVariant: ["tabular-nums"] },
+  messageText: { color: Vox.text, fontSize: 15, lineHeight: 21 },
+  locationCard: { borderTopColor: Vox.border, borderTopWidth: 1, marginTop: 3, paddingTop: 7, gap: 4 },
+  coordinateButton: { minHeight: 50, flexDirection: "row", alignItems: "center", gap: 9, paddingHorizontal: 9, borderRadius: 11, borderWidth: 1, borderColor: `${Vox.cyan}44`, backgroundColor: `${Vox.cyan}0A` },
+  coordinateCopy: { flex: 1, gap: 2 },
+  coordinateText: { color: Vox.cyan, fontSize: 14, fontWeight: "800", fontVariant: ["tabular-nums"] },
+  coordinateHint: { color: Vox.muted, fontSize: 10, fontWeight: "700" },
+  locationAccuracy: { color: Vox.muted, fontSize: 11, lineHeight: 15, marginTop: 2 },
+  copyButton: { minHeight: 44, flexDirection: "row", alignItems: "center", gap: 8, paddingHorizontal: 9, borderRadius: 10, marginTop: 1 },
+  copyButtonText: { color: Vox.cyan, fontSize: 12, fontWeight: "800" },
   composerPanel: { backgroundColor: Vox.surface, borderColor: Vox.border, borderWidth: 1, borderRadius: 16, padding: 11, gap: 8 },
   composerHeader: { flexDirection: "row", alignItems: "center", justifyContent: "space-between" },
-  counter: { color: Vox.dim, fontSize: 9, fontWeight: "800", fontVariant: ["tabular-nums"] },
-  composerRow: { minHeight: 46, flexDirection: "row", alignItems: "flex-end", gap: 8 },
-  input: { flex: 1, maxHeight: 94, minHeight: 44, color: Vox.text, fontSize: 13, lineHeight: 18, paddingHorizontal: 12, paddingVertical: 12, borderRadius: 12, backgroundColor: Vox.background, borderColor: Vox.border, borderWidth: 1 },
-  sendButton: { width: 44, height: 44, borderRadius: 13, alignItems: "center", justifyContent: "center", backgroundColor: Vox.cyan },
+  counter: { color: Vox.dim, fontSize: 11, fontWeight: "800", fontVariant: ["tabular-nums"] },
+  composerRow: { minHeight: 50, flexDirection: "row", alignItems: "flex-end", gap: 8 },
+  input: { flex: 1, maxHeight: 96, minHeight: 48, color: Vox.text, fontSize: 16, lineHeight: 21, paddingHorizontal: 12, paddingVertical: 12, borderRadius: 12, backgroundColor: Vox.background, borderColor: Vox.border, borderWidth: 1 },
+  sendButton: { width: 50, height: 50, borderRadius: 14, alignItems: "center", justifyContent: "center", backgroundColor: Vox.cyan },
   sendDisabled: { opacity: 0.35 },
-  composerFoot: { color: Vox.dim, fontSize: 9, lineHeight: 13 },
+  composerFoot: { color: Vox.dim, fontSize: 10, lineHeight: 14 },
 });

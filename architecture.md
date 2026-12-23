@@ -1,72 +1,64 @@
 # Andırın VOX — Mimari ve Tasarım
 
-## Ürün yaklaşımı ve tasarım
+Andırın VOX, aynı yerel Wi‑Fi veya hotspot ağı üzerindeki istasyonlar için Android odaklı bir PTT arayüzüdür. Dört sekme `Telsiz`, `Arazi`, `Mesajlar` ve `Ayarlar` olarak kalır. Web/Expo Go önizlemesi gerçek UDP, mikrofon veya Android servis davranışı sağlamaz.
 
-Andırın VOX, dağlık sahada ekiplerin aynı yerel ağda internet olmadan konuşması için Android odaklı PTT arayüzüdür. Sabit Expo Router / React Native / TypeScript altyapısı üstünde, Android telsiz motoru `modules/vox-radio` içindeki yerel Expo/Kotlin modülüdür. Web Preview yalnızca görsel ve demo akışıdır; gerçek UDP/ses servisi değildir.
+## Tasarım sistemi
 
-- **Tasarım hareketi:** Koyu saha ekipmanı arayüzü ile ölçüm cihazı HUD'ının birleşimi.
-- **İlkeler:** okunabilirlik ve büyük dokunma alanı; ağ/ses/izin durumunun görünürlüğü; konumda açık kullanıcı eylemi; işlevsel ve ölçülü efekt.
-- **Renk:** grafit/lacivert zemin; cyan ölçüm/bağlantı; lime hazır; coral yayın/hata; amber dikkat. Renk her zaman metin/ikonla birlikte kullanılır.
-- **Yerleşim:** tek elle kullanılan dikey panel, baskın basılı-tut PTT, sabit Telsiz/Harita/Mesajlar/Ayarlar sekmeleri.
-- **İmza:** dağ hattı + sinyal çizgili VOX amblemi; ince teknik ayırıcılar; hizalı mono koordinat/rakamlar.
-- **Etkileşim:** PTT yalnız basılıyken yayınlar; dokunsal tepki; mesaj/konum kullanıcı eyleminden sonra gönderilir. Demo/gerçek native ayrımı görünürdür.
-- **Marka:** saha ekipleri için hafif, net ve çevik yerel telsiz. Saha-Cyan `#37E6D0`.
+Uygulama koyu saha paneli ile ölçüm HUD'ını birleştirir. Eylem ve durum metni renk, ikon ve şekille birlikte gösterilir. Cyan bağlantı/eylem, lime hazır, green alım, coral yayın/hata, amber meşgul/belirsiz durum içindir. Telemetri yoksa `—` görünür. Uzun açıklamalar kısa durum etiketi ve bilgi modalına taşınır.
 
-## Katmanlar ve veri akışı
+Renk, tipografi, aralık, geometri ve durum tokenlarının kanonik kaynağı [`docs/design-system.md`](docs/design-system.md) dosyasıdır. Ekranların bileşen ve veri akışı [`docs/screen-architecture.md`](docs/screen-architecture.md) içinde açıklanır.
 
-1. `app/(tabs)/*`: dört sekmeli ekran; ağ/ses protokolü doğrudan çağrılmaz.
-2. `lib/radio-context.tsx`: ayar, SecureStore, bağlantı/PTT/mesaj/konum olaylarını tek arayüzde toplar; demo ile native yolu ayırır.
-3. `src/core-protocol`: saf TypeScript v2 codec/HMAC, lokasyon ve metin kodlaması, kayan tekrar penceresi; Vitest ile test edilir.
-4. `src/ptt`: test edilebilir TypeScript durum makinesi (UI/demo referansı).
-5. `modules/vox-radio/src`: Expo Modules API sözleşmesi ve olaylar.
-6. `modules/vox-radio/android/src/main/java/expo/modules/voxradio/`: Kotlin protocol, network, audio ve ptt paketleri; `PttForegroundService` komutları tek executor'da sıraya alır, multicast/UDP, HMAC sonrası replay guard, PTT lease ve ses I/O'sunu yönetir.
-7. `expo-location`: tek seferlik foreground GPS. Arka plan konum takibi yoktur.
+## Uygulama katmanları
 
-### Wire protokolü v2
+1. `app/(tabs)/*` dört ekranı ve tab rozetini içerir.
+2. `components/vox/field-chrome.tsx` tek satır HUD, bilgi modalı, durum rozeti, ses spektrumu ve sayaç halkasını sağlar.
+3. `components/vox/ui.tsx` ortak ekran, kart, düğme ve toast bileşenlerini sunar; ekranlar güvenli alan insetlerini kullanır.
+4. `lib/radio-context.tsx` ayarları, SecureStore anahtarını, bağlantı/PTT/mesaj/konum durumunu ve native ses/istasyon telemetrisini bir araya getirir.
+5. `src/core-protocol` TypeScript paket kodlama/çözme, HMAC, AES-GCM, konum/metin yükleri ve tekrar penceresi araçlarını içerir.
+6. `src/ptt` demo ve testlerde kullanılan PTT durum makinesidir.
+7. `modules/vox-radio/src` Expo Modules sözleşmesidir. `modules/vox-radio/android` Kotlin protokolü, UDP taşıması, ses I/O ve foreground servisini içerir.
+8. `expo-location` sadece kullanıcı konum düğmesine bastığında foreground GPS okur. Arka plan takibi yoktur.
 
-Bütün çok baytlı alanlar big-endian'dir. UDP datagramı HMAC etiketi dahil en çok 1.200 bayttır.
+## Paket protokolü
+
+Bütün çok baytlı alanlar big-endian'dir. UDP datagramı dış HMAC etiketi dahil en çok 1.200 bayttır. Her iki sürümde başlık 20 bayttır.
 
 | Ofset | Boyut | Alan |
 | --- | ---: | --- |
 | 0 | 2 | Magic: ASCII `VX` |
-| 2 | 1 | Sürüm: `2` |
-| 3 | 1 | Tür: START=1, AUDIO=2, END=3, HEARTBEAT=4, TEXT=5, LOCATION=6 |
-| 4 | 1 | Kanal: wire değeri 1–15 (arayüz 1–8) |
-| 5 | 4 | Paket türü/oturum başına unsigned sequence |
-| 9 | 4 | Unix epoch saniyesi (32 bit; milisaniye API'de saniyeye aşağı yuvarlanır) |
-| 13 | 4 | Başlangıçta üretilen unsigned 32 bit session ID |
-| 17 | 1 | Gönderen ID'sinin UTF‑8 bayt uzunluğu (1–32) |
-| 18 | 2 | Payload bayt uzunluğu |
-| 20 | değişken | Gönderen UTF‑8, sonra payload |
-| son | 16 | Önceki tüm baytlara HMAC-SHA256 uygulamasının ilk 16 baytı |
+| 2 | 1 | Sürüm: açık kipte `2`, şifreli kipte `3` |
+| 3 | 1 | START=1, AUDIO=2, END=3, HEARTBEAT=4, TEXT=5, LOCATION=6 |
+| 4 | 1 | Kanal: wire değeri 1–15; arayüz 1–8 |
+| 5 | 4 | Paket türü başına unsigned sıra numarası |
+| 9 | 4 | Unix epoch saniyesi |
+| 13 | 4 | Oturum için unsigned 32 bit session ID |
+| 17 | 1 | Gönderen kimliğinin UTF‑8 bayt uzunluğu, 1–32 |
+| 18 | 2 | Wire payload uzunluğu |
+| 20 | değişken | Gönderen kimliği ve payload |
+| son | 16 | Başlık ve gövde üstündeki HMAC-SHA256 ilk 16 baytı |
 
-HMAC başlık ve gövdeyi doğrular, gizlilik sağlamaz. V1 eski istemcilerle uyumlu değildir. Her paket tipi için ayrı sıra sayacı kullanılır; unsigned sayaç sarar. Android alıcı HMAC doğrulamasından sonra her (sender, session, type) akışı için 32 sıra numaralı kayar pencere kullanır, 128 akışı LRU ile bellekte tutar. Bu kalıcı değildir ve servis yeniden başlatıldığında sıfırlanır; LRU'dan atılan akış da geçmişini kaybeder. Epoch zamanı taşınır fakat saat farkları ve saat senkronizasyonu varsayımı olmaması nedeniyle paket yaşı reddi yapılmaz. Replay denetimi tek başına kimlik doğrulama veya güvenlik garantisi değildir.
+Şifreleme kapalıyken v2 payload'ı açık taşır; dış HMAC doğruluk/bütünlük denetimi yapar, gizlilik sağlamaz. Şifreleme açıkken v3 kullanılır. AES‑256 anahtarı `SHA‑256(kanal anahtarı)` ile türetilir. Payload, rastgele 12 bayt nonce, AES‑GCM ciphertext ve 16 bayt GCM etiketinden oluşur. Başlık ve gönderen alanı GCM AAD'sidir. Dış HMAC şifreli payload'ı da kapsar ve GCM çözmeden önce doğrulanır. İstemciler aynı kipte olmalıdır; v2/v3 kip uyuşmazlığındaki paketler reddedilir.
 
-`LOCATION` yükü 24 bayttır: enlem double, boylam double, doğruluk float (`-1` bilinmiyor), rakım float (NaN bilinmiyor). `TEXT` 1–512 UTF‑8 bayttır; Android alıcısı katı UTF‑8 çözümleme yapar. `AUDIO` yükü sıkıştırmasız 16 kHz mono PCM16 için tam 640 bayt/20 ms'dir; Opus codec yalnızca entegrasyon arayüzü olarak bulunur.
+Anahtar bütün eşlerde ortaktır. İstasyon kimliği tek başına kriptografik kimlik kanıtı değildir; ortak anahtarı bilen bir katılımcı başka kimlik kullanabilir. Anahtar rotasyonu, istasyon başına anahtar ve ileri gizlilik yoktur. QR/yapılandırma kodu kanal anahtarını düz metin olarak içerir.
 
-## PTT/Android yaşam döngüsü
+`LOCATION` yükü 24 bayttır: enlem double, boylam double, doğruluk float (`-1` bilinmiyor), rakım float (NaN bilinmiyor). `TEXT` 1–512 UTF‑8 bayttır. Mesaj arayüzü 180 karakter sınırı uygular.
 
-- `ACTION_START` Android foreground servisini hemen öne alır; başlat/durdur/PTT/metin/konum komutları tek executor sırasını izler.
-- Oturum başlangıcı sender ID'yi trimler, yeni session ID üretir, her tür sayacını ve replay penceresini sıfırlar.
-- Multicast transport paketleri doğrular; self-echo ve başka kanal atılır; HMAC doğrulaması tamamlandıktan sonra replay guard çağrılır.
-- START/AUDIO/END/HEARTBEAT aktif (sender, session) kimliğiyle eşleşmelidir; bozuk UTF‑8 metin ve 640 bayttan farklı ses çerçevesi işlenmez.
-- AudioRecord/AudioTrack alanlara hata çıkarabilecek start/play çağrılarından önce atanır; hata/durdurma sonunda bırakılır. AudioManager modu yalnızca servis değiştirdiyse önceki değere döner.
-- Ön plan bildirimi, audio focus, MulticastLock ve CPU wake lock üretici/Android sürümüne göre saha testinde doğrulanır.
+`AUDIO` gerçek Opus değildir. Ses 16 kHz mono PCM16, 20 ms ve 640 bayt/çerçevedir; ham örnek hızı yaklaşık 256 kbit/s'dir. Opus sınıfı yalnız entegrasyon arayüzüdür.
 
-## Harita
+## Android servis ve telemetri
 
-- Raster şablonu `https://{a|b|c}.tile.opentopomap.org/{z}/{x}/{y}.png`, başlangıç 37.57639, 36.35056.
-- Haritanın üzerinde kısa `© OpenStreetMap · SRTM · OpenTopoMap · CC BY-SA 3.0`, altında tam Türkçe kaynak atfı bulunur. Karolar internet ister; toplu çevrimdışı indirme/önbellekleme yoktur.
-- GPS koordinat kartı, harita sağlayıcısından bağımsızdır. İnternet veya tile servisinin sürekliliği garanti edilmez.
+`ACTION_START` foreground servisini başlatır. Servis komutlarını tek executor'da sıralar. PTT yayın başlangıcında 30 saniyelik native zaman aşımı kurar; UI sayacı ikincil korumadır. Serbest bırakma/hata yolları ses yakalama, ses efektleri, audio focus, multicast kilidi ve CPU kilidini bırakır.
 
-## Platform, test ve açık sınırlar
+Ses seviyesi AudioRecord'dan alınan PCM16 çerçevesinin RMS değeriyle dBFS olarak hesaplanır ve en fazla saniyede 10 kez `onAudioLevel` ile gönderilir. AEC/NS/AGC alanları Android efektlerinin gerçek etkin durumudur. İlk olay gelene kadar UI değeri ölçülmüyor gösterir.
 
-- Expo Go/web yalnızca demo; Android özel build gereklidir. SDK/Gradle/adb bulunmayan bu Sandbox'ta Kotlin derlemesi, JUnit ve fiziksel cihaz kabul testi yürütülemez.
-- TypeScript/Vitest testleri çalıştırılabilir. Android kaynak JUnit testleri kaynakta bulunur, ancak bu ortamda koşturulmuş sayılmaz.
-- Multicast router/hotspot, AP isolation, ekran kapalı pil kısıtlamaları ve tek konuşmacı yarışı üretici/ağ davranışına bağlıdır. Donanım PTT, internet relay'i, gerçek Opus/JNI, ses şifrelemesi ve sertifikalı acil durum sistemi kapsam dışıdır.
+Her yerel istasyon iki saniyede bir HEARTBEAT yoklaması yollar. Uyumlu eş yanıtından RTT ölçülür. Bir istasyon son geçerli paketten sekiz saniye sonra listeden düşer. Eski v2 eşler ya da heartbeat yanıtlamayan istemciler için RTT garantisi yoktur. Multicast ve AP isolation durumu otomatik doğrulanmaz.
 
-## Tasarım tokenları
+## Harita ve konum
 
-- Arka plan `#071018`; yüzey `#0E1A24`; yükseltilmiş panel `#12222D`; çerçeve `#20323D`.
-- Metin `#EAF4F6`; ikincil `#89A0AA`; eylem `#37E6D0`; hazır `#D9F26B`; yayın/hata `#FF6B63`; amber `#F4B85B`.
-- Ana PTT tam genişliğe yakın ve en az 88 dp yüksek; dokunma alanları büyük, koordinatlar tabular/mono biçimlidir.
+Harita OpenTopoMap raster karolarını çevrimiçi yükler. Varsayılan merkez Andırın'dır (37.57639, 36.35056). Kullanıcı konum düğmesiyle foreground fix alınır. Paylaşılan pinler yalnızca gerçek mesaj konumlarından oluşturulur. Doğruluk halkası mevcut fix doğruluğuyla çizilir. Mesafe/kerteriz, mevcut konum ve seçilen paylaşılan konum birlikte varsa hesaplanır; cihaz pusulası heading'i iddia edilmez.
+
+Karolar çevrimdışı indirilmez ve çevrimdışı harita garantisi yoktur. Atıf harita üstünde görünür. GPS ve LAN iletişimi karo indirme durumundan bağımsızdır.
+
+## Doğrulama ve sınırlar
+
+TypeScript kontrolü, Vitest, lint ve Expo bağımlılık kontrolü çalıştırılabilir. Kotlin kaynak testleri Android SDK/Gradle/adb bulunmadığı için bu Sandbox'ta koşturulamaz. Android derlemesi ve fiziksel cihaz kabul testi yapılmış sayılmaz. Multicast/hotspot, ekran kilidi, OEM pil politikası ve ses efektleri gerçek cihazlarda doğrulanmalıdır. Bu uygulama yaşam güvenliği sertifikalı telsiz değildir.

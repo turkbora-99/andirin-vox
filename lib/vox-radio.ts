@@ -3,7 +3,7 @@ import { Platform } from "react-native";
 import type { VoxRadioEvents } from "@/modules/vox-radio/src/VoxRadio.types";
 
 type NativeRadioBridge = {
-  startSession: (group: string, port: number, channel: number, secret: string, senderId: string, senderName: string) => Promise<boolean>;
+  startSession: (group: string, port: number, channel: number, secret: string, senderId: string, senderName: string, encryptionEnabled: boolean) => Promise<boolean>;
   pressToTalk: () => void;
   releaseToTalk: () => void;
   sendText: (text: string) => void;

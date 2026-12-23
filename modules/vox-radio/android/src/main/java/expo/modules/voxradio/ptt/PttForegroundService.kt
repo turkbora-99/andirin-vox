@@ -21,6 +21,7 @@ import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
+import android.os.SystemClock
 import androidx.core.app.NotificationCompat
 import expo.modules.voxradio.audio.OpusCodec
 import expo.modules.voxradio.audio.PassThroughOpusCodec
@@ -33,12 +34,16 @@ import expo.modules.voxradio.protocol.RadioProtocol
 import expo.modules.voxradio.ptt.PttPhase
 import expo.modules.voxradio.ptt.PttStateMachine
 import java.security.SecureRandom
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
+import kotlin.math.log10
+import kotlin.math.sqrt
 
 class PttForegroundService : Service() {
   companion object {
@@ -60,16 +65,23 @@ class PttForegroundService : Service() {
     const val EXTRA_LONGITUDE = "longitude"
     const val EXTRA_ACCURACY = "accuracyM"
     const val EXTRA_ALTITUDE = "altitudeM"
+    const val EXTRA_ENCRYPTION = "encryptionEnabled"
 
     private const val NOTIFICATION_CHANNEL = "andirinvox-radio"
     private const val NOTIFICATION_ID = 42190
     private const val LEASE_TIMEOUT_MS = 3_000L
+    private const val MAX_TRANSMIT_MS = 30_000L
+    private const val STATION_TIMEOUT_MS = 8_000L
   }
+
+  private data class StationPresence(val lastSeenElapsedMs: Long, val lastSeenMs: Long, val rttMs: Long?)
 
   private val serviceExecutor = Executors.newSingleThreadExecutor { r -> Thread(r, "andirinvox-ptt-service") }
   private val heartbeatExecutor: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor { r -> Thread(r, "andirinvox-lease") }
   private val sequences = FrameType.values().associateWith { AtomicLong(0) }
   private val replayGuard = PacketReplayGuard()
+  private val stations = linkedMapOf<String, StationPresence>()
+  private val pendingPings = linkedMapOf<Long, Long>()
   private val secureRandom = SecureRandom()
   private val sendLock = Any()
   private val jitter = FrameJitterBuffer(8)
@@ -82,17 +94,22 @@ class PttForegroundService : Service() {
   @Volatile private var captureThread: Thread? = null
   @Volatile private var playoutTask: ScheduledFuture<*>? = null
   @Volatile private var leaseCheckTask: ScheduledFuture<*>? = null
+  @Volatile private var stationHeartbeatTask: ScheduledFuture<*>? = null
+  @Volatile private var txTimeoutTask: ScheduledFuture<*>? = null
   @Volatile private var activeSpeakerId: String? = null
   @Volatile private var activeSpeakerName: String? = null
   @Volatile private var activeSpeakerSessionId: Long? = null
   @Volatile private var sessionId = 0L
   @Volatile private var transmitting = false
   @Volatile private var currentState = "IDLE"
+  @Volatile private var txStartedElapsedMs = 0L
+  @Volatile private var lastAudioLevelEmitMs = 0L
   private var pttStateMachine: PttStateMachine? = null
 
   private var groupAddress = "239.255.42.1"
   private var port = 42190
   private var channel = 1
+  private var encryptionEnabled = false
   private var secret = ByteArray(0)
   private var senderId = ""
   private var senderName = "Andırın VOX"
@@ -150,10 +167,13 @@ class PttForegroundService : Service() {
     secret = (intent.getStringExtra(EXTRA_SECRET) ?: "").toByteArray(Charsets.UTF_8)
     senderId = intent.getStringExtra(EXTRA_SENDER_ID).orEmpty().trim()
     senderName = intent.getStringExtra(EXTRA_SENDER_NAME) ?: "Andırın VOX"
+    encryptionEnabled = intent.getBooleanExtra(EXTRA_ENCRYPTION, false)
     require(senderId.isNotEmpty()) { "Station ID is required" }
     sessionId = secureRandom.nextInt().toLong() and 0xffffffffL
     sequences.values.forEach { it.set(0) }
     replayGuard.reset()
+    stations.clear()
+    pendingPings.clear()
     activeSpeakerSessionId = null
     pttStateMachine = PttStateMachine(senderId, LEASE_TIMEOUT_MS)
     running = true
@@ -177,6 +197,7 @@ class PttForegroundService : Service() {
         emitStatus("IDLE", "Multicast hazır")
         updateNotification("Kanal $channel · yerel ağ hazır")
         scheduleLeaseCheck()
+        scheduleStationHeartbeat()
       }
     } catch (error: Exception) {
       failSession(error.message ?: "Yerel UDP ağı açılamadı")
@@ -209,11 +230,19 @@ class PttForegroundService : Service() {
       }
       enableAudioEffects(record.audioSessionId)
       transmitting = true
+      txStartedElapsedMs = SystemClock.elapsedRealtime()
       activeSpeakerId = senderId
       activeSpeakerName = senderName
       activeSpeakerSessionId = sessionId
       setState("TRANSMITTING", senderId, senderName)
       sendFrame(FrameType.START, ByteArray(0))
+      txTimeoutTask?.cancel(false)
+      txTimeoutTask = heartbeatExecutor.schedule({ postService {
+        if (transmitting && SystemClock.elapsedRealtime() - txStartedElapsedMs >= MAX_TRANSMIT_MS) {
+          endTransmit("IDLE")
+          emitStatus("WARNING", "Maksimum 30 saniyelik yayın süresi doldu")
+        }
+      } }, MAX_TRANSMIT_MS, TimeUnit.MILLISECONDS)
       startCapture(record)
       updateNotification("Kanal $channel · YAYINDA")
     } catch (error: Exception) {
@@ -257,6 +286,7 @@ class PttForegroundService : Service() {
           val read = record.read(input, 0, input.size, AudioRecord.READ_BLOCKING)
           if (read > 0 && transmitting) {
             val frame = if (read == frameBytes) input.copyOf() else ByteArray(frameBytes).also { input.copyInto(it, endIndex = read.coerceAtMost(frameBytes)) }
+            emitAudioLevel(frame)
             sendFrame(FrameType.AUDIO, codec.encode(frame))
           } else if (read < 0) {
             postService { if (transmitting) endTransmit("ERROR") }
@@ -272,6 +302,8 @@ class PttForegroundService : Service() {
   private fun endTransmit(nextState: String) {
     if (!transmitting) return
     transmitting = false
+    txTimeoutTask?.cancel(false)
+    txTimeoutTask = null
     sendFrame(FrameType.END, ByteArray(0))
     if (nextState != "RECEIVING") pttStateMachine?.endTransmit()
     releaseCapture()
@@ -351,9 +383,10 @@ class PttForegroundService : Service() {
 
   private fun handleDatagram(bytes: ByteArray) {
     if (!running) return
-    val packet = RadioProtocol.decode(bytes, secret) ?: return
+    val packet = RadioProtocol.decode(bytes, secret, encryptionEnabled) ?: return
     if (packet.channel != channel || packet.senderId == senderId) return
     if (!replayGuard.accept(packet.senderId, packet.sessionId, packet.type, packet.sequence)) return
+    markStationSeen(packet.senderId)
     val stateMachine = pttStateMachine ?: return
     when (packet.type) {
       FrameType.START -> {
@@ -402,6 +435,7 @@ class PttForegroundService : Service() {
       }
       FrameType.HEARTBEAT -> {
         if (activeSpeakerId == packet.senderId && activeSpeakerSessionId == packet.sessionId) stateMachine.receivePacket(packet.senderId, packet.senderId)
+        handleStationHeartbeat(packet)
       }
       FrameType.TEXT -> {
         val text = RadioProtocol.decodeUtf8(packet.payload)?.trim()
@@ -461,7 +495,7 @@ class PttForegroundService : Service() {
           payload = payload,
           sessionId = sessionId,
         )
-        target.send(RadioProtocol.encode(packet, secret))
+        target.send(RadioProtocol.encode(packet, secret, encryptionEnabled))
       }
     } catch (error: Exception) {
       val detail = error.message ?: "UDP paket gönderilemedi"
@@ -475,6 +509,84 @@ class PttForegroundService : Service() {
       if (!running) return@scheduleAtFixedRate
       postService { expireRemoteSpeaker() }
     }, 500, 500, TimeUnit.MILLISECONDS)
+  }
+
+  private fun scheduleStationHeartbeat() {
+    stationHeartbeatTask?.cancel(false)
+    stationHeartbeatTask = heartbeatExecutor.scheduleAtFixedRate({
+      postService { if (running) sendHeartbeatProbe() }
+    }, 500, 2_000, TimeUnit.MILLISECONDS)
+  }
+
+  private fun sendHeartbeatProbe() {
+    val nonce = secureRandom.nextLong()
+    val now = SystemClock.elapsedRealtime()
+    pendingPings[nonce] = now
+    pendingPings.entries.removeIf { now - it.value > 10_000L }
+    while (pendingPings.size > 64) pendingPings.remove(pendingPings.keys.first())
+    sendFrame(FrameType.HEARTBEAT, ByteBuffer.allocate(9).order(ByteOrder.BIG_ENDIAN).put(0).putLong(nonce).array())
+    publishStations()
+  }
+
+  private fun handleStationHeartbeat(packet: RadioPacket) {
+    val payload = packet.payload
+    if (payload.size < 9) return
+    val data = ByteBuffer.wrap(payload).order(ByteOrder.BIG_ENDIAN)
+    val kind = data.get().toInt() and 0xff
+    val nonce = data.long
+    if (kind == 0 && payload.size == 9) {
+      val target = senderId.toByteArray(Charsets.UTF_8)
+      val reply = ByteBuffer.allocate(10 + target.size).order(ByteOrder.BIG_ENDIAN)
+        .put(1).putLong(nonce).put(target.size.toByte()).put(target).array()
+      sendFrame(FrameType.HEARTBEAT, reply)
+    } else if (kind == 1 && payload.size >= 10) {
+      val targetSize = data.get().toInt() and 0xff
+      if (targetSize !in 1..32 || payload.size != 10 + targetSize) return
+      val targetBytes = ByteArray(targetSize)
+      data.get(targetBytes)
+      val target = RadioProtocol.decodeUtf8(targetBytes) ?: return
+      if (target != senderId) return
+      val sentAt = pendingPings.remove(nonce) ?: return
+      val elapsed = SystemClock.elapsedRealtime()
+      stations[packet.senderId] = StationPresence(elapsed, System.currentTimeMillis(), elapsed - sentAt)
+      publishStations()
+    }
+  }
+
+  private fun markStationSeen(id: String) {
+    if (id == senderId) return
+    val previous = stations[id]
+    stations[id] = StationPresence(SystemClock.elapsedRealtime(), System.currentTimeMillis(), previous?.rttMs)
+    publishStations()
+  }
+
+  private fun publishStations() {
+    val now = SystemClock.elapsedRealtime()
+    stations.entries.removeIf { now - it.value.lastSeenElapsedMs > STATION_TIMEOUT_MS }
+    RadioEventHub.emit("onStations", mapOf("stations" to stations.map { (id, presence) -> mapOf(
+      "senderId" to id, "lastSeenMs" to presence.lastSeenMs, "rttMs" to presence.rttMs,
+    ) }))
+  }
+
+  private fun emitAudioLevel(frame: ByteArray) {
+    val now = SystemClock.elapsedRealtime()
+    if (now - lastAudioLevelEmitMs < 100L) return
+    lastAudioLevelEmitMs = now
+    var sum = 0.0
+    var samples = 0
+    var index = 0
+    while (index + 1 < frame.size) {
+      val sample = (((frame[index + 1].toInt() shl 8) or (frame[index].toInt() and 0xff)).toShort()).toInt()
+      sum += sample.toDouble() * sample.toDouble()
+      samples++
+      index += 2
+    }
+    val rms = if (samples == 0) 0.0 else sqrt(sum / samples) / 32768.0
+    val dbfs = 20.0 * log10(rms.coerceAtLeast(0.000001))
+    RadioEventHub.emit("onAudioLevel", mapOf(
+      "dbfs" to dbfs, "aec" to (aec?.enabled == true), "ns" to (ns?.enabled == true),
+      "agc" to (agc?.enabled == true), "codec" to "PCM16", "bitrateKbps" to 256,
+    ))
   }
 
   private fun expireRemoteSpeaker() {
@@ -569,6 +681,10 @@ class PttForegroundService : Service() {
     restoreAudioMode()
     leaseCheckTask?.cancel(false)
     leaseCheckTask = null
+    stationHeartbeatTask?.cancel(false)
+    stationHeartbeatTask = null
+    txTimeoutTask?.cancel(false)
+    txTimeoutTask = null
     val activeTransport = transport
     transport = null
     try { activeTransport?.close() } catch (_: Exception) { }
@@ -580,6 +696,8 @@ class PttForegroundService : Service() {
     }
     pttStateMachine?.reset()
     pttStateMachine = null
+    stations.clear()
+    pendingPings.clear()
     activeSpeakerId = null
     activeSpeakerName = null
     activeSpeakerSessionId = null

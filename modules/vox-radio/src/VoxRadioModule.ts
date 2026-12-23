@@ -3,7 +3,7 @@ import { NativeModule, requireNativeModule } from "expo";
 import type { VoxRadioEvents, VoxRadioMessage, VoxRadioLocation, VoxRadioSessionConfig, VoxRadioStatus } from "./VoxRadio.types";
 
 declare class VoxRadioModule extends NativeModule<VoxRadioEvents> {
-  startSession(group: string, port: number, channel: number, secret: string, senderId: string, senderName: string): Promise<boolean>;
+  startSession(group: string, port: number, channel: number, secret: string, senderId: string, senderName: string, encryptionEnabled: boolean): Promise<boolean>;
   pressToTalk(): void;
   releaseToTalk(): void;
   sendText(text: string): void;

@@ -6,10 +6,10 @@ import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { RadioStateColor, Vox } from "@/constants/vox-theme";
 import type { PttState } from "@/src/ptt/state-machine";
 
-export function Screen({ children, scroll = false, style }: { children: React.ReactNode; scroll?: boolean; style?: ViewProps["style"] }) {
+export function Screen({ children, scroll = false, style, fullBleed = false }: { children: React.ReactNode; scroll?: boolean; style?: ViewProps["style"]; fullBleed?: boolean }) {
   const insets = useSafeAreaInsets();
   return (
-    <View style={[styles.screen, { paddingTop: Math.max(insets.top, 14) + 8 }, style]}>
+    <View style={[styles.screen, { paddingTop: fullBleed ? insets.top : Math.max(insets.top, 10) }, fullBleed && styles.fullBleed, style]}>
       {children}
     </View>
   );
@@ -119,6 +119,7 @@ export const common = StyleSheet.create({
 
 const styles = StyleSheet.create({
   screen: { flex: 1, width: "100%", maxWidth: 520, alignSelf: "center", backgroundColor: Vox.background, paddingHorizontal: 18, paddingBottom: 12, gap: 18 },
+  fullBleed: { paddingHorizontal: 0, paddingBottom: 0, gap: 0 },
   panel: { backgroundColor: Vox.surface, borderColor: Vox.border, borderWidth: 1, borderRadius: 18, padding: 16 },
   eyebrow: { color: Vox.cyan, fontSize: 10, fontWeight: "800", letterSpacing: 1.7 },
   titleRow: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", marginBottom: 1 },

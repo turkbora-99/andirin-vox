@@ -68,6 +68,11 @@ const config: ExpoConfig & { logoUrl: string } = {
   icon: "./assets/images/icon.png",
   scheme: env.scheme,
   userInterfaceStyle: "dark",
+  androidStatusBar: {
+    barStyle: "light-content",
+    backgroundColor: "#071018",
+    translucent: false,
+  },
   ios: {
     supportsTablet: true,
     bundleIdentifier: env.iosBundleId,

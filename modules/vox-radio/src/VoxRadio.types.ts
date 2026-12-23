@@ -28,6 +28,8 @@ export type VoxRadioEvents = {
   onStatus: (event: VoxRadioStatus) => void;
   onMessage: (event: VoxRadioMessage) => void;
   onLocation: (event: VoxRadioLocation) => void;
+  onAudioLevel: (event: { dbfs: number; aec: boolean; ns: boolean; agc: boolean; codec: "PCM16"; bitrateKbps: number }) => void;
+  onStations: (event: { stations: Array<{ senderId: string; lastSeenMs: number; rttMs: number | null }> }) => void;
 };
 
 export type VoxRadioSessionConfig = {
@@ -37,4 +39,5 @@ export type VoxRadioSessionConfig = {
   secret: string;
   senderId: string;
   senderName: string;
+  encryptionEnabled: boolean;
 };

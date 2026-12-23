@@ -5,7 +5,10 @@ import java.nio.ByteOrder
 import java.nio.charset.CharacterCodingException
 import java.nio.charset.CodingErrorAction
 import java.security.MessageDigest
+import java.security.SecureRandom
 import javax.crypto.Mac
+import javax.crypto.Cipher
+import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.SecretKeySpec
 
 enum class FrameType(val id: Int) {
@@ -33,10 +36,14 @@ object RadioProtocol {
   private const val MAX_SENDER_BYTES = 32
   private const val MIN_SECRET_BYTES = 32
   private const val MAX_TIMESTAMP_MS = 0xffffffffL * 1_000L + 999L
-  private const val VERSION = 2
+  private const val CLEAR_VERSION = 2
+  private const val ENCRYPTED_VERSION = 3
+  private const val GCM_NONCE_BYTES = 12
+  private const val GCM_TAG_BITS = 128
   private const val MAGIC = 0x5658
+  private val secureRandom = SecureRandom()
 
-  fun encode(packet: RadioPacket, secret: ByteArray): ByteArray {
+  fun encode(packet: RadioPacket, secret: ByteArray, encryptionEnabled: Boolean = false): ByteArray {
     require(secret.size >= MIN_SECRET_BYTES) { "Channel key must be at least 32 UTF-8 bytes" }
     require(packet.channel in 1..15) { "Channel must be in 1..15" }
     require(packet.sequence in 0..0xffffffffL) { "Sequence is outside unsigned 32-bit range" }
@@ -44,32 +51,46 @@ object RadioProtocol {
     require(packet.timestampMs in 0..MAX_TIMESTAMP_MS) { "Timestamp is outside protocol range" }
     val sender = packet.senderId.trim().toByteArray(Charsets.UTF_8)
     require(sender.isNotEmpty() && sender.size <= MAX_SENDER_BYTES) { "Sender ID must be 1..32 UTF-8 bytes" }
-    val signedSize = HEADER_BYTES + sender.size + packet.payload.size
+    val wirePayloadSize = packet.payload.size + if (encryptionEnabled) GCM_NONCE_BYTES + TAG_BYTES else 0
+    val signedSize = HEADER_BYTES + sender.size + wirePayloadSize
     require(signedSize + TAG_BYTES <= MAX_PACKET_BYTES) { "UDP payload exceeds safe limit" }
-    require(packet.payload.size <= 0xffff) { "Payload length exceeds protocol field" }
+    require(wirePayloadSize <= 0xffff) { "Payload length exceeds protocol field" }
 
     val signed = ByteBuffer.allocate(signedSize).order(ByteOrder.BIG_ENDIAN)
     signed.putShort(MAGIC.toShort())
-    signed.put(VERSION.toByte())
+    signed.put((if (encryptionEnabled) ENCRYPTED_VERSION else CLEAR_VERSION).toByte())
     signed.put(packet.type.id.toByte())
     signed.put(packet.channel.toByte())
     signed.putInt(packet.sequence.toInt())
     signed.putInt((packet.timestampMs / 1_000L).toInt())
     signed.putInt(packet.sessionId.toInt())
     signed.put(sender.size.toByte())
-    signed.putShort(packet.payload.size.toShort())
+    signed.putShort(wirePayloadSize.toShort())
     signed.put(sender)
-    signed.put(packet.payload)
+    if (encryptionEnabled) {
+      val aad = signed.array().copyOfRange(0, HEADER_BYTES + sender.size)
+      val nonce = ByteArray(GCM_NONCE_BYTES).also(secureRandom::nextBytes)
+      val aesKey = MessageDigest.getInstance("SHA-256").digest(secret)
+      val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+      cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(aesKey, "AES"), GCMParameterSpec(GCM_TAG_BITS, nonce))
+      cipher.updateAAD(aad)
+      signed.put(nonce).put(cipher.doFinal(packet.payload))
+      aesKey.fill(0)
+    } else {
+      signed.put(packet.payload)
+    }
     val authenticated = signed.array()
     val tag = mac(secret, authenticated).copyOf(TAG_BYTES)
     return authenticated + tag
   }
 
-  fun decode(bytes: ByteArray, secret: ByteArray): RadioPacket? {
+  fun decode(bytes: ByteArray, secret: ByteArray, encryptionEnabled: Boolean = false): RadioPacket? {
     if (secret.size < MIN_SECRET_BYTES || bytes.size < HEADER_BYTES + 1 + TAG_BYTES || bytes.size > MAX_PACKET_BYTES) return null
     val view = ByteBuffer.wrap(bytes).order(ByteOrder.BIG_ENDIAN)
     if (view.short.toInt() and 0xffff != MAGIC) return null
-    if (view.get().toInt() and 0xff != VERSION) return null
+    val version = view.get().toInt() and 0xff
+    if (version != CLEAR_VERSION && version != ENCRYPTED_VERSION) return null
+    if ((version == ENCRYPTED_VERSION) != encryptionEnabled) return null
     val type = FrameType.fromId(view.get().toInt() and 0xff) ?: return null
     val channel = view.get().toInt() and 0xff
     if (channel !in 1..15) return null
@@ -88,7 +109,22 @@ object RadioProtocol {
 
     val sender = decodeUtf8(bytes.copyOfRange(HEADER_BYTES, HEADER_BYTES + senderLength))?.takeIf { it.isNotBlank() } ?: return null
     val payloadStart = HEADER_BYTES + senderLength
-    return RadioPacket(type, channel, sequence, timestamp, sender, bytes.copyOfRange(payloadStart, signedLength), sessionId)
+    var payload = bytes.copyOfRange(payloadStart, signedLength)
+    if (version == ENCRYPTED_VERSION) {
+      if (payload.size < GCM_NONCE_BYTES + TAG_BYTES) return null
+      val nonce = payload.copyOfRange(0, GCM_NONCE_BYTES)
+      val sealed = payload.copyOfRange(GCM_NONCE_BYTES, payload.size)
+      val aesKey = MessageDigest.getInstance("SHA-256").digest(secret)
+      payload = try {
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(aesKey, "AES"), GCMParameterSpec(GCM_TAG_BITS, nonce))
+        cipher.updateAAD(bytes.copyOfRange(0, payloadStart))
+        cipher.doFinal(sealed)
+      } catch (_: Exception) {
+        return null
+      } finally { aesKey.fill(0) }
+    }
+    return RadioPacket(type, channel, sequence, timestamp, sender, payload, sessionId)
   }
 
   fun decodeUtf8(bytes: ByteArray): String? = try {

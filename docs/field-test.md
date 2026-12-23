@@ -1,42 +1,45 @@
 # Andırın VOX — Android saha doğrulama formu
 
-> **Test durumu: bu Sandbox'ta yürütülmedi.** Android SDK, Gradle/Gradle wrapper, APK ve fiziksel Android cihaz bulunmadığından aşağıdaki maddeler kabul adımlarıdır; sonuçları “geçti” olarak işaretlemeyin. Uygulama doğrulanmış/sertifikalı acil durum haberleşme sistemi değildir.
+> **Test durumu: bu Sandbox'ta yürütülmedi.** Android SDK/Gradle/adb ve fiziksel cihaz yoktur. Aşağıdaki satırlar kabul adımlarıdır; sonuçları test etmeden işaretlemeyin. Uygulama yaşam güvenliği sertifikalı telsiz değildir.
 
 ## Hazırlık
 
 | Alan | Kaydedilecek değer |
 | --- | --- |
 | Tarih / test sorumlusu | ______________________________ |
-| Android cihaz A / model / Android sürümü | ______________________________ |
-| Android cihaz B / model / Android sürümü | ______________________________ |
-| Uygulama build / commit | ______________________________ |
-| Wi‑Fi erişim noktası veya hotspot / bant | ______________________________ |
-| Multicast grup / UDP port / kanal | ______________________________ |
+| Android cihaz A / model / sürüm | ______________________________ |
+| Android cihaz B / model / sürüm | ______________________________ |
+| Build / commit | ______________________________ |
+| Wi‑Fi veya hotspot / bant | ______________________________ |
+| Multicast / port / kanal | ______________________________ |
+| Protokol kipi: v2 açık veya v3 AES-GCM | ______________________________ |
 | Ağ yöneticisi izin/onayı | ______________________________ |
 
-İki cihazı aynı Wi‑Fi veya hotspot ağına bağlayın. Ağda istemci/AP yalıtımı kapalı olmalı ve UDP multicast'in engellenmediği ağ yöneticisi tarafından doğrulanmalıdır. Her iki istasyonda aynı grup, port, kanal ve en az 32 UTF‑8 baytlık ortak HMAC anahtarını güvenli ve bant dışı yöntemle yapılandırın. Gerçek anahtarı test günlüğüne yazmayın. İki cihazın da v2 build kullandığını doğrulayın; v1 ile uyumluluk yoktur.
+İki cihazı aynı Wi‑Fi veya hotspot'a bağlayın. Multicast erişimini ve AP/client isolation ayarını ağ yöneticisiyle doğrulayın; uygulama bu değerleri kendi başına tespit etmez. Her istasyonda aynı grup, port, kanal, ortak anahtar ve şifreleme kipini seçin. Gerçek anahtarı test günlüğüne yazmayın. v2, AES-GCM kapalı kiptir; v3 AES-GCM açık kiptir.
 
 ## Kabul adımları
 
 | # | Kontrol | Beklenen sonuç | Sonuç / not |
 | --- | --- | --- | --- |
-| 1 | Uygulamayı Expo Go değil, `modules/vox-radio` içeren özel Android build ile açın. | Native modül hazır görünür; açılış çökmez. | ☐ Geçti ☐ Kaldı |
-| 2 | İlk oturumda mikrofon ve bildirim izinlerini verin; konum iznini henüz vermeyin. | Oturum başlatırken mikrofon/foreground-service akışı çalışır; arka plan konum izni istenmez. | ☐ Geçti ☐ Kaldı |
-| 3 | İki cihazda aynı v2 kanal değerleri ve anahtarla oturum açın. | Foreground bildirim görünür; multicast alımı yerel ağda başlar. | ☐ Geçti ☐ Kaldı |
-| 4 | A'dan basılı-tut PTT ile konuşup bırakın; B'den tekrarlayın. | Her iki yönde yayın/dinleme durumu doğru; bırakınca END; ses tam 640 bayt/20 ms PCM çerçeveleriyle taşınır. | ☐ Geçti ☐ Kaldı |
-| 5 | A konuşurken B'de PTT'ye basın; göndericiyi durdurun/ağını kesin. | Meşgul/çakışma davranışı kaydedilir; END veya 3 saniyelik lease sonrası kanal serbest kalır. | ☐ Geçti ☐ Kaldı |
-| 6 | Türkçe karakterli metin ve sınıra yakın mesaj gönderin. | UTF‑8 metin tek kez ulaşır; 180 karakter/512 bayt sınırları uygulanır. | ☐ Geçti ☐ Kaldı |
-| 7 | Yanlış anahtar veya farklı kanal kullanın, sonra doğru ayara dönün. | HMAC/kanal uyuşmazlığı paketleri işlenmez; doğru ayarda tekrar alınır. | ☐ Geçti ☐ Kaldı |
-| 8 | Bir cihazda oturumu kapatıp yeniden açın. | Yeni 32 bit session ID ve sıfırlanmış sayaçlarla eşleşme yeniden çalışır; eski START/END eski oturum eşleşmesini bozmaz. | ☐ Geçti ☐ Kaldı |
-| 9 | Protokol test düzeneğiyle aynı imzalı sender/session/type/sequence paketini tekrar oynatın; ayrıca sıra dışı fakat 32 paketlik pencere içindeki sıralamayı deneyin. | HMAC doğrulamasından sonra yinelenen/eski sıra reddedilir; pencere içi paket kaybı/sıra değişimi gözlemlenir. Bu pencere yalnız bellektedir, kalıcı koruma değildir. | ☐ Geçti ☐ Kaldı |
-| 10 | Yalnız “Konumumu al / paylaş” düğmesine dokunup izin verin. | Tek seferlik konum, doğruluk ve mevcutsa rakım gösterilir/paylaşılır; gönderilmeyen arka plan konumu yoktur. | ☐ Geçti ☐ Kaldı |
-| 11 | Alınan koordinatı kopyalayıp Android harita uygulamasıyla açın. | Ondalık koordinat doğru kopyalanır; `geo:` intent'i hedef uygulamada konumu açar. | ☐ Geçti ☐ Kaldı |
-| 12 | İnternet açıkken topoğrafik haritayı ve atfı, sonra internet kapalıyken karoları kontrol edin. | Karolar ve © OSM/SRTM/OpenTopoMap (CC BY-SA 3.0) atfı görünür; çevrimdışı yeni karo garantisi yoktur; LAN PTT/GPS ayrı kalır. | ☐ Geçti ☐ Kaldı |
-| 13 | Radyo açıkken ekranı kilitleyin; en az 5 dakika alım, sonra PTT ve durdurma deneyin. | Foreground servis devam eder; OEM pil kısıtları, bildirim, wake lock, ses odağı ve kaynak bırakma not edilir. | ☐ Geçti ☐ Kaldı |
-| 14 | Wi‑Fi'yi kapatın, oturumu durdurun, uygulamayı tekrar açın; izinleri reddederek de deneyin. | Socket, MulticastLock, AudioRecord/Track, ses odağı, AudioManager modu ve wake lock bırakılır; hata görünür ve çökme olmaz. | ☐ Geçti ☐ Kaldı |
+| 1 | `modules/vox-radio` içeren özel Android build'i açın. | Native modül hazır görünür; açılış çökmez. | ☐ Geçti ☐ Kaldı |
+| 2 | Mikrofon ve bildirim izinleri verin; konum iznini henüz vermeyin. | Oturum başlatılırken gereken izinler alınır; arka plan konum izni istenmez. | ☐ Geçti ☐ Kaldı |
+| 3 | İki cihazda aynı v2/v3 kipi, kanal ayarları ve anahtarla oturum açın. | Foreground bildirim görünür; multicast alımı başlar. | ☐ Geçti ☐ Kaldı |
+| 4 | Bir cihazda yalnız AES-GCM kipini değiştirin. | v2/v3 uyuşmazlığı paketleri çözülemez; eşler haberleşmez. Sonra aynı kipi geri yükleyin. | ☐ Geçti ☐ Kaldı |
+| 5 | Her iki yönde basılı-tut PTT deneyin; en az bir kez kilit mandalını açıp elle bırakın. | Yayın/dinleme durumu doğru; normal bırakmada END gönderilir. PCM16 çerçevesi 640 bayt/20 ms'dir. | ☐ Geçti ☐ Kaldı |
+| 6 | PTT kilidini açık tutarak kesintisiz yayını 30 saniyeyi geçirin. | Android foreground servis 30 saniye sınırında yayını keser; UI kilidi kapatır ve geri bildirim verir. | ☐ Geçti ☐ Kaldı |
+| 7 | PTT ile konuşurken dBFS, AEC, NS, AGC ve codec alanlarını izleyin. | Native telemetri geldiyse dBFS ve efekt durumu görünür. Codec PCM16 ve ham bitrate yaklaşık 256 kbit/s olarak etiketlenir; Opus iddia edilmez. | ☐ Geçti ☐ Kaldı |
+| 8 | İki istasyon açıkken aktif istasyon listesi ve RTT'yi izleyin; birini kapatın. | HEARTBEAT yanıt veren eş için RTT görünür; sekiz saniye sonra listeden düşer. Eski istemci/engellenen multicast RTT sağlamayabilir. | ☐ Geçti ☐ Kaldı |
+| 9 | Türkçe kısa metin ve sınır değerine yakın metin gönderin. | UTF‑8 metin tek kez ulaşır; 180 karakter/512 bayt sınırı uygulanır. Teslim alındısı beklenmez. | ☐ Geçti ☐ Kaldı |
+| 10 | Yanlış anahtar veya farklı kanal deneyip doğru değere dönün. | HMAC/kanal doğrulaması geçmeyen paketler işlenmez. | ☐ Geçti ☐ Kaldı |
+| 11 | QR/kopyalama kodunu yalnız kontrollü ortamda üretip başka cihaza elle aktarın. | Kanal, grup, port, anahtar ve kip formu doldurur; otomatik bağlantı başlamaz. QR/gösterilen JSON'da anahtar okunabilir. | ☐ Geçti ☐ Kaldı |
+| 12 | Yalnız Konum düğmesine basarak tek seferlik GPS izni verin. | Koordinat ve varsa doğruluk/rakım gösterilir/paylaşılır; arka plan takip yapılmaz. | ☐ Geçti ☐ Kaldı |
+| 13 | Paylaşılan koordinat pinini seçin; kopyala/haritada aç ve mesafe/kerteriz gösterimini deneyin. | Kopyalama/açma koordinatı taşır. Mesafe/kerteriz, kendi fix'i ve seçili paylaşım birlikte varsa görünür. | ☐ Geçti ☐ Kaldı |
+| 14 | İnternet açık ve kapalıyken harita karolarını inceleyin. | OpenTopoMap ve atıf görünür. Çevrimdışı karolar indirilmez; çevrimdışı harita garantisi yoktur. | ☐ Geçti ☐ Kaldı |
+| 15 | Ekranı kilitleyip en az beş dakika ses alımı, PTT ve durdurma deneyin. | Foreground servis ve OEM pil davranışı kaydedilir; bildirimin/MulticastLock/wake lock'ın durumu not edilir. | ☐ Geçti ☐ Kaldı |
+| 16 | Wi‑Fi'yi kapatın, oturumu durdurup tekrar açın; izinleri reddederek de deneyin. | Socket, kayıt/çalma, ses odağı, AudioManager modu ve wake lock bırakılır; hata görünür ve çökme olmaz. | ☐ Geçti ☐ Kaldı |
 
-## Başarı ölçütü ve kayıt
+## Test kaydı
 
-Her iki yönde PTT, metin, yanlış anahtar/kanal reddi, session restart, tekrar paket, kullanıcı eylemiyle konum, kopyalama/açma ve durdurma/ekran kilidi iki cihazda gözlenmelidir. Cihaz modeli, Android sürümü, hotspot/router, paket kaybı, çakışma, ses gecikmesi, pil ve başarısız adımlar kaydedilir. Multicast koşulları üretici/ağ yapılandırmasına bağlıdır; otomatik Vitest/JUnit testleri fiziksel cihazı kanıtlamaz. Kotlin/JUnit testleri bu Sandbox'ta Gradle/Android SDK olmadığı için yürütülmemiştir.
+Her iki yönde PTT, metin, v2/v3 kip eşleşmesi, yanlış anahtar/kanal reddi, heartbeat, 30 saniye otomatik bırakma, kullanıcı eylemiyle konum, harita ve kaynak bırakma kontrollerini kaydedin. Cihaz modeli, Android sürümü, ağ/AP, paket kaybı, RTT, gecikme, pil ve başarısız adımları yazın. AP isolation ve multicast durumu ağ yöneticisi tarafından ayrıca doğrulanmalıdır.
 
-**Sınırlamalar:** HMAC-SHA256 bütünlük ve ortak anahtar denetimidir, şifreleme değildir. Replay penceresi 32 paket/akış, en çok 128 bellekteki akışla sınırlı; servis yeniden başlatılınca sıfırlanır ve zaman damgası yaş doğrulaması yoktur. Ses sıkıştırmasız 16 kHz mono PCM, 20 ms/640 bayttır; gerçek Opus/JNI yoktur. Bu uygulama hassas/yaşam-kritik kullanım için onaylı telsiz yerine kullanılamaz.
+Replay koruması bellekte ve sınırlıdır. Servis yeniden başlatılınca replay geçmişi sıfırlanır. Ses sıkıştırmasız PCM16'dır; gerçek Opus/JNI yoktur. Bu uygulama sertifikalı acil durum telsizi yerine kullanılamaz.

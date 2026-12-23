@@ -1,50 +1,54 @@
 # Andırın VOX — Ürün Gereksinimleri
 
-## Ürün amacı ve kullanıcı deneyimi
+## Ürün amacı
 
-Andırın VOX, aynı Wi‑Fi veya telefon hotspot'una bağlı Android cihazlar arasında internet olmadan çalışan, tek elle kullanılabilir yerel ağ Bas-Konuş (PTT) uygulamasıdır. Kısa metin ve yalnızca kullanıcının açık eylemiyle alınan/paylaşılan koordinat desteği vardır. Ürün kritik haberleşme sertifikalı telsiz değildir.
+Andırın VOX aynı Wi‑Fi veya telefon hotspot ağına bağlı istasyonlar arasında Android odaklı yerel PTT, kısa metin ve kullanıcı isteğiyle konum paylaşımı sunar. Uygulama kritik/yaşam güvenliği iletişimi için sertifikalı telsiz değildir.
 
-- Türkçe, koyu mod öncelikli, yüksek kontrastlı saha arayüzü; yayın, dinleme, boşta, kanal meşgul ve hata durumları renk yanında metinle de ayrılır.
-- Telsiz ekranı büyük basılı-tut PTT kontrolü, aktif konuşmacı, kanal, bağlantı ve izin durumlarını gösterir.
-- Mesaj ekranı kısa kanal metnini ve alınan konumları gösterir. Kullanıcı konum düğmesine basmadan arka planda konum alınmaz.
-- Ayarlarda istasyon adı/ID, multicast grubu, UDP portu, kanal ve ortak kanal anahtarı bulunur. İstasyon kimliği 1–32 UTF‑8 bayt, mesaj en çok 180 karakter/512 UTF‑8 bayt, anahtar en az 32 UTF‑8 bayttır. Anahtar Android'de SecureStore ile saklanır; web önizlemesi onu yalnızca bellekte tutar.
-- Topoğrafik harita Andırın merkezinde (**37.57639, 36.35056**) başlar; yakınlaştırma/kaydırma, paylaşılan konum işareti ve koordinat kopyalama/harici haritada açma sunar.
+Dört sekme `Telsiz`, `Arazi`, `Mesajlar` ve `Ayarlar` olarak kalır. Koyu saha arayüzünde durumlar yazı, renk ve ikonla ayrılır. Safe-area ve status bar çakışmaları engellenir. Her sekmenin üst HUD'ı tek satır çağrı kimliği, kanal rozeti, bağlantı LED'i ve bilgi eylemi içerir.
 
-## Ağ, wire protokolü ve güvenlik
+## Telsiz
 
-- Varsayılan multicast adresi `239.255.42.1`, UDP portu `42190`; Android kanal seçimi 1–8'dir. Wire alanı 1–15 aralığını taşır.
-- Eşten eşe UDP multicast; paket türleri `START`, `AUDIO`, `END`, `HEARTBEAT`, `TEXT`, `LOCATION`. Paket sınırı HMAC dahil 1200 bayttır.
-- Yalnızca **v2** wire formatı uygulanır; v1 istemcilerle geriye uyumluluk yoktur. Sabit 20 bayt big-endian başlık: `VX` (2), sürüm (1), tür (1), kanal (1), unsigned sıra (4), epoch-saniye zaman damgası (4), unsigned oturum kimliği (4), gönderen UTF‑8 bayt uzunluğu (1), payload uzunluğu (2). Sonra 1–32 bayt gönderen kimliği, payload ve imzalı başlık+gövde üzerinde HMAC‑SHA256'ın ilk 16 baytı gelir.
-- Sıra sayacı her paket türü ve oturum için ayrı 32 bit sayaçtır; zaman damgası saniye hassasiyetindedir. Her servis başlangıcında 32 bit rastgele oturum kimliği üretilir.
-- Android'de paket biçimi/HMAC doğrulamasından sonra gönderen/oturum/tür başına 32 paketlik kayan tekrar penceresi uygulanır; en fazla 128 akış bellekte LRU olarak tutulur. Bu **bellek içi ve sınırlı** korumadır: servis yeniden başlayınca veya akış LRU'dan atılınca geçmiş kalıcı olarak tutulmaz. Sistem saatine bağlı yaş/tazelik doğrulaması yapılmaz; zaman damgası sıralama/teşhis içindir. Bu sınırlar güvenlik garantisi olarak yorumlanmamalıdır.
-- HMAC, ortak anahtarla paket bütünlüğü ve anahtarı bilen bir eşten geldiğine dair doğrulama sağlar; **şifreleme değildir**. Yayın içeriği ve koordinatlar aynı yerel ağdaki gözlemcilere karşı gizlenmez; ortak anahtarı bilen bir katılımcı başka bir istasyon kimliğini taklit edebilir. Anahtarı bant dışı güvenli paylaşın.
-- Paket self-echo'ları atılır; lease zaman aşımı ve istemci durum makinesi meşgul kanalı yönetir. Multicast, ağ genelinde atomik konuşmacı kilidi sağlamaz; eşzamanlı basma/yarışlar saha testinde değerlendirilmelidir.
+- Büyük PTT alanı basılı-tut davranışını kullanır. İsteğe bağlı kilit mandalı görünür ve kullanıcı tarafından elle bırakılabilir.
+- Native Android servisi en çok 30 saniyelik sürekli yayından sonra PTT'yi otomatik keser. UI sayacı/progress halkası aynı sınırı görünür kılar.
+- TX/RX/meşgul/boşta durumları ayrı kontrastla gösterilir. Son konuşmacı son anons sonrasında ekranda kalır.
+- VU dBFS, AEC/NS/AGC ve codec/bitrate yalnızca native ses telemetrisi varsa gösterilir. Ses yolu 16 kHz mono PCM16, 20 ms/640 bayt ve yaklaşık 256 kbit/s ham örnek hızıdır. Gerçek Opus codec yoktur.
+- Aktif istasyonlar geçerli paket ve HEARTBEAT gözlemiyle listelenir. RTT yalnız heartbeat yanıtı veren uyumlu eşlerde ölçülür; AP isolation/multicast durumu `Doğrulanmadı` gösterilir.
 
-### Konum yükü
+## Arazi
 
-`LOCATION` payload'ı big-endian 24 bayttır: enlem double, boylam double, doğruluk float (bilinmiyorsa `-1`), rakım float (bilinmiyorsa NaN). Geçerli rakım aralığı −1.000…10.000 m; doğruluk 0…100.000 m'dir. Rakım yalnızca cihazın mevcut ölçümünden alınır.
+- Harita tab ve üst HUD arasındaki kullanılabilir yüksekliği kaplar. Yarı saydam yüzen kontroller zoom, katman bilgisi, koordinat ve harici açma/kopyalama sunar.
+- Varsayılan merkez 37.57639, 36.35056 Andırın'dır. OpenTopoMap çevrimiçi raster karoları kullanılır.
+- Paylaşılan pinler alınmış konum mesajlarından, GPS işareti yalnızca kullanıcı isteğiyle alınmış foreground fix'ten gelir. Doğruluk halkası fix doğruluğunu temsil eder.
+- Mesafe/kerteriz yalnızca mevcut fix ile seçilmiş paylaşılan pin birlikte varsa gösterilir. Cihaz heading'i veya çevrimdışı karo cache'i varsayılmaz.
+- Çevrimdışı durumu açıkça `karolar indirilmedi / garanti yok` şeklinde gösterilir. Arka plan konum takibi yapılmaz.
 
-## Ses, servis ve platform
+## Mesajlar
 
-- Android özel build'de foreground service; AudioRecord/AudioTrack, AudioFocus, Wi‑Fi MulticastLock ve gerektiğinde CPU wake lock kullanılır. Servis komutları tek iş parçacıklı sıraya alınır; kaynaklar durdurma/hata yollarında bırakılır.
-- Ses profili gerçek Opus değildir: **16 kHz, mono PCM16, 20 ms, her AUDIO payload tam 640 bayt**, 8 çerçeveli küçük jitter kuyruğu. AEC/NS/AGC donanım destekliyorsa açılır.
-- Android 13+ mikrofon ve bildirim izinleri oturum başlatma anında istenir. Konum foreground'da yalnızca kullanıcı talebiyle alınır; arka plan konum servisi yoktur.
-- Fiziksel PTT tuşu OEM'e özgü olduğu için bu build'de garanti edilmez; uygulama içindeki büyük PTT ana kontrol yoludur.
+- Hızlı taslaklar: `TAMAM`, `BEKLEMEDE`, `KONUMA GEÇ`, `ACİL DURUM`. Bir şablona dokunmak göndermez; taslağa yazar.
+- Koordinat kartı harita uygulamasında açılabilir veya panoya kopyalanabilir. HMAC rozeti paket doğrulamasını belirtir.
+- HMAC içerik gizliliği sağlamaz. AES-GCM yalnızca Ayarlar'da açılmışsa kullanılır.
+- Sekmede okunmamış mesaj sayacı gösterilir ve Mesajlar açılınca okunmuş olarak işaretlenir. Teslim alındısı üretilmez.
 
-## Harita ve çevrimdışı davranış
+## Ayarlar ve anahtar paylaşımı
 
-- Harita katmanı OpenTopoMap raster karolarını (`https://{a|b|c}.tile.opentopomap.org/{z}/{x}/{y}.png`) kullanır; OSM verisi/SRTM topoğrafyası ve gölgelendirme sağlar. Harita üstünde kısa, altında tam Türkçe atıf: OpenStreetMap katkıcıları, SRTM ve OpenTopoMap (CC BY-SA 3.0).
-- Harita karoları internet ister ve üçüncü taraf sağlayıcıya bağlıdır. Toplu çevrimdışı indirme/önbellekleme yapılmaz. İnternet yokken GPS ve yerel telsiz bağımsız çalışabilir; topoğrafik karo görünürlüğü garanti edilmez.
+- İstasyon adı/ID, multicast grubu, UDP portu, kanal ve ortak anahtar ayarlanır. UI kanal aralığı 1–8; wire protokol 1–15'tir. ID 1–32 UTF‑8 bayt, anahtar en az 32 UTF‑8 bayt olmalıdır.
+- Kanal anahtarı Android'de SecureStore/Keystore desteğiyle saklanır. Web önizlemesi anahtarı yalnız bellekte tutar.
+- İsteğe bağlı AES-GCM bütün istasyonlarda aynı kipte etkinleştirilmelidir. Kıp uyuşmazlığında paketler okunmaz.
+- QR/kopyalama kodu kanal, grup, port, anahtar ve şifreleme kipini içerir. Anahtar görüntüde ve JSON'da açıkça görünür; kod yalnız güvenilir kişilerle paylaşılır.
+- Multicast/AP isolation için otomatik doğrulama yapılmaz. Aktif eş sayısı yalnız gerçek native telemetri verisinden gösterilir ve eksik olabilir.
 
-## Doğrulama ve kabul
+## Protokol ve güvenlik
 
-- TypeScript/Vitest kapsamı protokol v2 gidiş-dönüşü, hatalı uzunluk/HMAC/UTF‑8, koordinatlar, sıra tekrar penceresi ve deterministik PTT state-machine davranışını kapsar.
-- Kotlin protokol, replay-window, jitter-buffer ve state-machine için JUnit kaynak testleri vardır; bu çalışma ortamında Android SDK/Gradle/adb bulunmadığından Kotlin derlemesi/JUnit ve fiziksel cihaz testi yürütülemez.
-- Expo web/Go önizlemesi yalnızca arayüz/demo davranışıdır; gerçek UDP multicast, native mikrofon, ekran kilidi veya Android servis kanıtı değildir. Cihaz testi tamamlanmadıkça “çalışıyor/saha doğrulandı” denmez.
-- Android saha kabul listesi: `docs/field-test.md`. Hedef/kısıt, cihaz izinleri, AP yalıtımı, hotspot multicast, yanlış anahtar, PTT, ekran kilidi, konum ve kaynak bırakma kontrolleridir.
+Varsayılan grup `239.255.42.1`, UDP portu `42190`'dur. Paket sınırı dış HMAC etiketi dahil 1.200 bayttır. Şifreleme kapalıyken v2 HMAC'li açık paket, açıkken v3 AES-256-GCM + dış HMAC paket kullanılır. Şifreli payload 12 bayt nonce, ciphertext ve 16 bayt GCM etiketinden oluşur. Ayrıntılar `architecture.md` içindedir.
 
-## Açık ürün sınırları
+HMAC ortak anahtarı bilen bir katılımcıdan gelen paket bütünlüğünü doğrular; tek başına şifreleme veya güçlü istasyon kimliği sağlamaz. Ortak anahtarı bilen bir katılımcı başka ID kullanabilir. Anahtar rotasyonu, per-station key, ileri gizlilik, kalıcı replay defteri ve timestamp yaş reddi yoktur. İstemciler v2/v3 ayarında uyumlu olmalıdır.
 
-- Proje sabit Expo SDK 58 / React Native / TypeScript altyapısını korur; Android Kotlin modülü `modules/vox-radio` altındadır. Alt sorumluluklar kod paketleri olarak ayrıdır, ayrı Gradle alt projeleri değildir.
-- İnternet relay'i, üyelik, ses şifreleme, gerçek Opus/JNI, teslim alındısı, kalıcı replay defteri, donanım PTT garantisi ve yaşam güvenliği sertifikası yoktur.
-- Android native modül Expo Go'da bulunmaz; özel Android development build ve gerçek iki cihaz gereklidir. Bu Sandbox'ta Android derlemesi ve saha testi doğrulanmamıştır.
+Sıra sayacı her paket türü ve oturum için ayrı unsigned 32 bit sayaçtır. Android alıcısı replay doğrulamasını bellekteki kayan pencereyle yapar; servis yeniden başlatılınca geçmiş sıfırlanır. Replay penceresi tek başına güvenlik garantisi değildir.
+
+## Doğrulama ve açık sınırlar
+
+- `pnpm check`, `pnpm test`, `pnpm lint` ve `pnpm exec expo install --check` proje içi doğrulamalardır.
+- Kotlin/JUnit kaynak testleri bulunur. Bu çalışma ortamında Android SDK, Gradle/adb ve cihaz olmadığı için Kotlin derlemesi, JUnit çalıştırması ve saha kabulü yapılmış değildir.
+- Özel Android build ve iki gerçek cihaz gereklidir. Web/Expo Go yalnız UI/demo davranışıdır.
+- Multicast router/AP yalıtımı, ekran kilidi, OEM pil davranışı, ses seviyesi/efektler ve PTT cutoff gerçek cihazlarda test edilmelidir.
+- Gerçek Opus/JNI, hardware PTT garantisi, relay, teslim alındısı ve yaşam güvenliği sertifikası kapsam dışıdır.
