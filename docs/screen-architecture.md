@@ -30,7 +30,7 @@ TAMAM, BEKLEMEDE, KONUMA GEÇ ve ACİL DURUM düğmeleri taslağı doldurur; gö
 
 Kaynak: `app/(tabs)/settings.tsx`.
 
-İstasyon, LAN/UDP, güvenlik ve paylaşım alanları ayrıdır. Multicast ve AP isolation `Doğrulanmadı` olarak kalır. Görünen eş sayısı yalnızca native istasyon telemetrisinden gelir. AES-GCM seçeneği diğer istasyonlarla kip eşleşmesi gerektirir; ayar oturum kapalıyken kaydedilir. QR/JSON, kanal/grup/port/anahtar/kip içerir. Anahtar QR veya ekrandaki kodda açıkça okunabildiği için aktarım yalnızca güvenilir kanalda yapılmalıdır. İçe aktarma formu doldurur ve otomatik bağlanmaz.
+İstasyon, LAN/UDP, güvenlik ve paylaşım alanları ayrıdır. Ağ paneli iki cihazı aynı Wi‑Fi veya telefon erişim noktasına bağlama adımlarını verir. Android kısayolları sistem Wi‑Fi ve tethering ayarlarını açar; OEM doğrudan ekranı sunmazsa genel Ayarlar'a geçer. Hotspot istemci yalıtımı multicast'i engelleyebilir ve uygulama bunu değiştirmez. Multicast/AP isolation `Doğrulanmadı` olarak kalır. Görünen eş sayısı yalnızca native istasyon telemetrisinden gelir. AES-GCM seçeneği diğer istasyonlarla kip eşleşmesi gerektirir; ayar oturum kapalıyken kaydedilir. QR/JSON, kanal/grup/port/anahtar/kip içerir. Anahtar QR veya ekrandaki kodda açıkça okunabildiği için aktarım yalnızca güvenilir kanalda yapılmalıdır. İçe aktarma formu doldurur ve otomatik bağlanmaz.
 
 ## Veri akışı
 

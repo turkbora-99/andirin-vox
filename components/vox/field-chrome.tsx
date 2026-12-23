@@ -68,7 +68,12 @@ export function AudioSpectrum({ dbfs, active, size = 204 }: { dbfs: number | nul
     return { x1: center + Math.cos(angle) * inner, y1: center + Math.sin(angle) * inner, x2: center + Math.cos(angle) * outer, y2: center + Math.sin(angle) * outer };
   });
   const color = active ? Vox.coral : Vox.cyan;
-  return <Svg width={size} height={size} style={StyleSheet.absoluteFill}>
+  return <Svg
+    pointerEvents="none"
+    width={size}
+    height={size}
+    style={[styles.spectrum, { width: size, height: size, marginLeft: -center, marginTop: -center }]}
+  >
     <Circle cx={center} cy={center} r={center - 28} fill="none" stroke={`${color}33`} strokeWidth="1" />
     {lines.map((line, index) => <Line key={index} {...line} stroke={color} strokeWidth={index % 3 === 0 ? 2.4 : 1.4} strokeLinecap="round" opacity={active ? 0.46 + amp * 0.5 : 0.32} />)}
   </Svg>;
@@ -82,13 +87,14 @@ export function CountdownRing({ progress, primary, secondary, diameter = 62 }: {
   return <View style={{ width: diameter, height: diameter, alignItems: "center", justifyContent: "center" }}>
     <Svg width={diameter} height={diameter} style={StyleSheet.absoluteFill}>
       <Circle cx={diameter / 2} cy={diameter / 2} r={radius} stroke={Vox.border} strokeWidth={stroke} fill="none" />
-      <Circle cx={diameter / 2} cy={diameter / 2} r={radius} stroke={normalized > 0.82 ? Vox.coral : Vox.cyan} strokeWidth={stroke} strokeDasharray={`${circumference * normalized} ${circumference}`} strokeLinecap="round" rotation="-90" origin={`${diameter / 2}, ${diameter / 2}`} fill="none" />
+      <Circle cx={diameter / 2} cy={diameter / 2} r={radius} stroke={normalized > 0.82 ? Vox.coral : Vox.cyan} strokeWidth={stroke} strokeDasharray={`${circumference * normalized} ${circumference}`} strokeLinecap="round" transform={`rotate(-90 ${diameter / 2} ${diameter / 2})`} fill="none" />
     </Svg>
     <Text style={styles.timerPrimary}>{primary}</Text><Text style={styles.timerSecondary}>{secondary}</Text>
   </View>;
 }
 
 const styles = StyleSheet.create({
+  spectrum: { position: "absolute", left: "50%", top: "50%" },
   topBar: { minHeight: 46, flexDirection: "row", alignItems: "center", gap: 9, paddingHorizontal: 12, borderRadius: 14, borderWidth: 1, borderColor: Vox.border, backgroundColor: Vox.surface },
   callSign: { flex: 1, minWidth: 44, color: Vox.text, fontSize: 13, fontWeight: "900", letterSpacing: 0.2 },
   channelBadge: { paddingHorizontal: 9, minHeight: 28, alignItems: "center", justifyContent: "center", borderRadius: 9, borderWidth: 1, borderColor: `${Vox.cyan}66`, backgroundColor: `${Vox.cyan}12` },

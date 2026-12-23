@@ -1,7 +1,7 @@
 import { Ionicons } from "@expo/vector-icons";
 import * as Clipboard from "expo-clipboard";
 import { useMemo, useState } from "react";
-import { KeyboardAvoidingView, Platform, Pressable, ScrollView, StyleSheet, Switch, Text, TextInput, View } from "react-native";
+import { KeyboardAvoidingView, Linking, Platform, Pressable, ScrollView, StyleSheet, Switch, Text, TextInput, View } from "react-native";
 import QRCode from "react-native-qrcode-svg";
 import { utf8ToBytes } from "@noble/hashes/utils";
 
@@ -121,6 +121,24 @@ function SettingsForm({ radio }: { radio: ReturnType<typeof useRadio> }) {
     }
   };
 
+  const openNetworkSettings = async (target: "wifi" | "hotspot") => {
+    if (Platform.OS !== "android") {
+      showToast("Wi‑Fi ve erişim noktası kısayolları Android'de kullanılabilir.");
+      return;
+    }
+    const action = target === "wifi" ? "android.settings.WIFI_SETTINGS" : "android.settings.TETHER_SETTINGS";
+    try {
+      await Linking.sendIntent(action);
+    } catch {
+      try {
+        await Linking.sendIntent("android.settings.SETTINGS");
+        showToast("Bu cihazda doğrudan ağ ekranı açılamadı; Ayarlar'dan Wi‑Fi veya Erişim Noktası'nı seçin.");
+      } catch {
+        showToast("Telefon ayarları açılamadı. Wi‑Fi veya Erişim Noktası'nı elle açın.");
+      }
+    }
+  };
+
   return (
     <Screen>
       <KeyboardAvoidingView style={{ flex: 1 }} behavior={Platform.OS === "ios" ? "padding" : undefined}>
@@ -146,6 +164,20 @@ function SettingsForm({ radio }: { radio: ReturnType<typeof useRadio> }) {
 
           <Panel style={styles.panel}>
             <View style={styles.panelHeader}><View><Eyebrow>AĞ</Eyebrow><Text style={styles.panelTitle}>LAN / UDP multicast</Text></View><Ionicons name="git-network-outline" size={22} color={Vox.cyan} /></View>
+            <View style={styles.networkGuide}>
+              <Text style={styles.networkGuideTitle}>Wi‑Fi veya telefon erişim noktası</Text>
+              <Text style={styles.helper}>İki telefonu aynı Wi‑Fi ağına bağlayın ya da bir telefonda erişim noktası açıp diğerini bağlayın. Erişim noktasında cihaz yalıtımı açıksa yerel ses/veri ulaşmayabilir.</Text>
+              <View style={styles.networkActionRow}>
+                <Pressable accessibilityRole="button" accessibilityLabel="Telefonun Wi-Fi ayarlarını aç" onPress={() => void openNetworkSettings("wifi")} style={styles.networkAction}>
+                  <Ionicons name="wifi-outline" size={16} color={Vox.cyan} />
+                  <Text style={styles.networkActionText}>WI‑FI AYARLARI</Text>
+                </Pressable>
+                <Pressable accessibilityRole="button" accessibilityLabel="Telefonun hotspot ve erişim noktası ayarlarını aç" onPress={() => void openNetworkSettings("hotspot")} style={styles.networkAction}>
+                  <Ionicons name="radio-outline" size={16} color={Vox.cyan} />
+                  <Text style={styles.networkActionText}>HOTSPOT AYARLARI</Text>
+                </Pressable>
+              </View>
+            </View>
             <Field label="MULTICAST GRUBU" value={group} onChangeText={setGroup} placeholder="239.255.42.1" editable={!locked} />
             {!groupValid ? <Text style={styles.validation}>224.0.0.0–239.255.255.255 aralığı gerekli.</Text> : null}
             <Field label="UDP PORTU" value={port} onChangeText={(value) => setPort(value.replace(/[^0-9]/g, "").slice(0, 5))} placeholder="42190" keyboardType="numeric" editable={!locked} />
@@ -218,6 +250,11 @@ const styles = StyleSheet.create({
   runtimeSub: { color: Vox.muted, fontSize: 10, lineHeight: 14, marginTop: 2 },
   runtimeTag: { color: Vox.cyan, fontSize: 8, fontWeight: "900", letterSpacing: 0.8 },
   panel: { gap: 11 },
+  networkGuide: { gap: 8, padding: 10, borderRadius: 12, borderWidth: 1, borderColor: `${Vox.cyan}44`, backgroundColor: `${Vox.cyan}08` },
+  networkGuideTitle: { color: Vox.text, fontSize: 12, fontWeight: "800" },
+  networkActionRow: { flexDirection: "row", gap: 8 },
+  networkAction: { flex: 1, minHeight: 42, flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 6, paddingHorizontal: 7, borderRadius: 10, borderWidth: 1, borderColor: Vox.border, backgroundColor: Vox.background },
+  networkActionText: { color: Vox.cyan, fontSize: 8, fontWeight: "900", letterSpacing: 0.35 },
   panelHeader: { flexDirection: "row", justifyContent: "space-between", alignItems: "center", marginBottom: 1 },
   panelTitle: { color: Vox.text, fontSize: 15, fontWeight: "800", marginTop: 4 },
   fieldWrap: { gap: 5 },

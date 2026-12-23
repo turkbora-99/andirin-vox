@@ -18,6 +18,7 @@ Renk, tipografi, aralık, geometri ve durum tokenlarının kanonik kaynağı [`d
 6. `src/ptt` demo ve testlerde kullanılan PTT durum makinesidir.
 7. `modules/vox-radio/src` Expo Modules sözleşmesidir. `modules/vox-radio/android` Kotlin protokolü, UDP taşıması, ses I/O ve foreground servisini içerir.
 8. `expo-location` sadece kullanıcı konum düğmesine bastığında foreground GPS okur. Arka plan takibi yoktur.
+9. Ayarlar'daki ağ kısayolları Android `Linking.sendIntent` ile Wi‑Fi (`android.settings.WIFI_SETTINGS`) veya tethering (`android.settings.TETHER_SETTINGS`) ekranını açar. OEM ekranı sunmazsa genel sistem Ayarları'na düşer; ağ bağlantısı uygulama tarafından kurulmaz.
 
 ## Paket protokolü
 
