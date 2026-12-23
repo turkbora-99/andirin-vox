@@ -6,6 +6,7 @@ import expo.modules.voxradio.protocol.RadioProtocol
 import java.io.Closeable
 import java.net.DatagramPacket
 import java.net.InetAddress
+import java.net.NetworkInterface
 import java.net.InetSocketAddress
 import java.net.MulticastSocket
 import java.util.concurrent.atomic.AtomicBoolean
@@ -43,7 +44,13 @@ class UdpRadioTransport(
       created.reuseAddress = true
       created.soTimeout = 250
       created.bind(InetSocketAddress(port))
-      created.joinGroup(destination)
+      val wifiInterface = findWifiMulticastInterface()
+      if (wifiInterface != null) {
+        created.networkInterface = wifiInterface
+        created.joinGroup(InetSocketAddress(destination, port), wifiInterface)
+      } else {
+        created.joinGroup(destination)
+      }
       running.set(true)
       Thread(::receiveLoop, "andirinvox-udp-rx").apply { isDaemon = true; start() }
     } catch (error: Exception) {
@@ -51,6 +58,27 @@ class UdpRadioTransport(
       close()
       throw error
     }
+  }
+
+  private fun findWifiMulticastInterface(): NetworkInterface? {
+    val interfaces = try {
+      NetworkInterface.getNetworkInterfaces()?.toList().orEmpty()
+    } catch (_: Exception) {
+      emptyList()
+    }
+    return interfaces
+      .asSequence()
+      .filter { networkInterface ->
+        try { networkInterface.isUp && networkInterface.supportsMulticast() } catch (_: Exception) { false }
+      }
+      .sortedBy { networkInterface ->
+        val name = networkInterface.name.lowercase()
+        if (name.startsWith("wlan") || name.startsWith("wifi") || name.startsWith("ap")) 0 else 1
+      }
+      .firstOrNull { networkInterface ->
+        val name = networkInterface.name.lowercase()
+        name.startsWith("wlan") || name.startsWith("wifi") || name.startsWith("ap") || name.startsWith("swlan")
+      }
   }
 
   fun send(bytes: ByteArray) {

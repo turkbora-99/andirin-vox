@@ -1,7 +1,7 @@
 import { Ionicons } from "@expo/vector-icons";
 import * as Clipboard from "expo-clipboard";
-import { useMemo, useState } from "react";
-import { KeyboardAvoidingView, Linking, Platform, Pressable, ScrollView, StyleSheet, Switch, Text, TextInput, View } from "react-native";
+import { useEffect, useMemo, useState } from "react";
+import { KeyboardAvoidingView, Linking, PermissionsAndroid, Platform, Pressable, ScrollView, StyleSheet, Switch, Text, TextInput, View } from "react-native";
 import QRCode from "react-native-qrcode-svg";
 
 import { Eyebrow, Panel, PrimaryButton, Screen, ScreenTitle, Toast } from "@/components/vox/ui";
@@ -9,6 +9,8 @@ import { FieldTopBar, InfoModal } from "@/components/vox/field-chrome";
 import { Vox } from "@/constants/vox-theme";
 import { generateCommonKey, getCommonKeyByteLength, MIN_COMMON_KEY_BYTES } from "@/lib/radio-key";
 import { isValidMulticastAddress, useRadio } from "@/lib/radio-context";
+import { getNativeRadio } from "@/lib/vox-radio";
+import type { LocalHotspot } from "@/modules/vox-radio/src/VoxRadio.types";
 
 const CONFIG_FORMAT = "andirinvox-channel-config";
 const MAX_QR_CHARS = 1800;
@@ -63,9 +65,59 @@ function SettingsForm({ radio }: { radio: ReturnType<typeof useRadio> }) {
   const [encryptionEnabled, setEncryptionEnabled] = useState(settings.encryptionEnabled);
   const [showSecret, setShowSecret] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [hotspotStarting, setHotspotStarting] = useState(false);
   const [showQR, setShowQR] = useState(false);
   const [importText, setImportText] = useState("");
   const [infoOpen, setInfoOpen] = useState(false);
+  const [hotspot, setHotspot] = useState<LocalHotspot | null>(() => {
+    try { return { active: getNativeRadio()?.getWifiStatus().hotspotActive ?? false }; }
+    catch { return null; }
+  });
+
+  useEffect(() => {
+    const native = getNativeRadio();
+    if (!native) return;
+    const subscription = native.addListener("onHotspotStatus", (event) => setHotspot(event));
+    return () => subscription.remove();
+  }, []);
+
+  const wifiQr = useMemo(() => {
+    if (!hotspot?.active || !hotspot.ssid) return "";
+    const escape = (value: string) => value.replace(/[\\;,:\"]/g, (character) => `\\${character}`);
+    return `WIFI:T:${hotspot.passphrase ? "WPA" : "nopass"};S:${escape(hotspot.ssid)};P:${escape(hotspot.passphrase ?? "")};;`;
+  }, [hotspot]);
+
+  const startAppHotspot = async () => {
+    const native = getNativeRadio();
+    if (Platform.OS !== "android" || !native) { showToast("Uygulama hotspot'u yalnızca Android özel derlemesinde kullanılabilir."); return; }
+    if (hotspotStarting) return;
+    setHotspotStarting(true);
+    try {
+      const permissionName = Number(Platform.Version) >= 33 ? "android.permission.NEARBY_WIFI_DEVICES" : PermissionsAndroid.PERMISSIONS.ACCESS_FINE_LOCATION;
+      const permission = await PermissionsAndroid.request(permissionName as never);
+      if (permission !== PermissionsAndroid.RESULTS.GRANTED) {
+        if (permission === PermissionsAndroid.RESULTS.NEVER_ASK_AGAIN) {
+          showToast("Wi-Fi izni kalıcı reddedildi. Uygulama bilgisi > İzinler bölümünden izin verin.");
+          try { await Linking.openSettings(); } catch { /* Ayarlara elle gidilebilir. */ }
+        } else {
+          showToast("Wi-Fi izni verilmedi; Android yerel hotspot isteği başlatılmadı.");
+        }
+        return;
+      }
+      const result = await native.startLocalHotspot();
+      setHotspot(result);
+      showToast("Hotspot açıldı. İkinci telefonda QR'ı okutun, ağa katılmayı onaylayın ve internet yoksa ‘bağlı kal’ seçin.");
+    } catch (error) {
+      showToast(error instanceof Error ? `Hotspot açılamadı: ${error.message}` : "Android hotspot isteğini reddetti. Wi-Fi/tethering ayarlarını kontrol edin.");
+    } finally {
+      setHotspotStarting(false);
+    }
+  };
+
+  const stopAppHotspot = () => {
+    try { getNativeRadio()?.stopLocalHotspot(); setHotspot({ active: false }); showToast("Uygulama hotspot'u kapatıldı."); }
+    catch { showToast("Hotspot kapatılamadı; Android Wi-Fi ayarlarını kontrol edin."); }
+  };
 
   const locked = connected;
   const secretByteLength = getCommonKeyByteLength(secret);
@@ -187,6 +239,26 @@ function SettingsForm({ radio }: { radio: ReturnType<typeof useRadio> }) {
             <View style={styles.networkGuide}>
               <Text style={styles.networkGuideTitle}>Wi‑Fi veya telefon erişim noktası</Text>
               <Text style={styles.helper}>İki telefonu aynı yerel Wi‑Fi ağına bağlayın ya da bir telefonda erişim noktası açıp diğerini bağlayın. Uygulama UDP multicast kullanır; misafir ağı, istemci yalıtımı veya bazı hotspot cihazları eşler arası trafiği engelleyebilir.</Text>
+              <View style={styles.networkActionRow}>
+                <Pressable accessibilityRole="button" disabled={hotspotStarting || hotspot?.active} onPress={() => void startAppHotspot()} style={[styles.networkAction, (hotspotStarting || hotspot?.active) && styles.disabled]}>
+                  <Ionicons name={hotspotStarting ? "hourglass-outline" : hotspot?.active ? "radio" : "radio-outline"} size={16} color={Vox.cyan} />
+                  <Text style={styles.networkActionText}>{hotspotStarting ? "ANDROID BEKLENİYOR…" : hotspot?.active ? "UYGULAMA HOTSPOT'U AÇIK" : "HOTSPOT OLUŞTUR"}</Text>
+                </Pressable>
+                {hotspot?.active ? <Pressable accessibilityRole="button" onPress={stopAppHotspot} style={styles.networkAction}><Text style={styles.networkActionText}>DURDUR</Text></Pressable> : null}
+              </View>
+              {hotspot?.active ? (
+                <View style={{ flexDirection: "row", gap: 14, alignItems: "center", padding: 12, marginTop: 10, borderRadius: 12, backgroundColor: "rgba(0,0,0,0.24)" }}>
+                  {wifiQr ? <QRCode value={wifiQr} size={104} backgroundColor="#ffffff" color="#071018" /> : null}
+                  <View style={{ flex: 1 }}>
+                    <Text style={styles.networkGuideTitle}>Yerel ağ · internet yok</Text>
+                    <Text style={styles.helper}>SSID: {hotspot.ssid || "Android yerel erişim noktası"}</Text>
+                    <Text style={styles.helper}>Parola: {hotspot.passphrase || "Bu ağ parola istemiyor"}</Text>
+                    <Text style={styles.helper}>Diğer telefonda QR’ı tarayın veya Wi‑Fi ayarlarından SSID’ye katılın; uygulama karşı telefonu otomatik bağlayamaz.</Text>
+                  </View>
+                </View>
+              ) : null}
+              {hotspot?.error ? <Text style={styles.validation}>{hotspot.error}</Text> : null}
+              {hotspot?.active ? <Text style={styles.helper}>İkinci telefonda QR sonrası Android’in “İnternet yok” uyarısı çıkarsa bu ağa bağlı kalmayı onaylayın. İki cihazda da Andırın VOX’u açık tutup aynı kanal/anahtar ayarlarını kullanın.</Text> : null}
               <View style={styles.networkActionRow}>
                 <Pressable accessibilityRole="button" accessibilityLabel="Telefonun Wi-Fi ayarlarını aç" onPress={() => void openNetworkSettings("wifi")} style={styles.networkAction}>
                   <Ionicons name="wifi-outline" size={16} color={Vox.cyan} />

@@ -12,22 +12,25 @@ Dört sekme `Telsiz`, `Arazi`, `Mesajlar` ve `Ayarlar` olarak kalır. Koyu saha 
 - Native Android servisi en çok 30 saniyelik sürekli yayından sonra PTT'yi otomatik keser. UI sayacı/progress halkası aynı sınırı görünür kılar.
 - TX/RX/meşgul/boşta durumları ayrı kontrastla gösterilir. Son konuşmacı son anons sonrasında ekranda kalır.
 - VU dBFS, AEC/NS/AGC ve codec/bitrate yalnızca native ses telemetrisi varsa gösterilir. Ses yolu 16 kHz mono PCM16, 20 ms/640 bayt ve yaklaşık 256 kbit/s ham örnek hızıdır. Gerçek Opus codec yoktur.
-- Aktif istasyonlar geçerli paket ve HEARTBEAT gözlemiyle listelenir. RTT yalnız heartbeat yanıtı veren uyumlu eşlerde ölçülür; AP isolation/multicast durumu `Doğrulanmadı` gösterilir.
+- Aktif cihaz listesi Telsiz ve Mesajlar ekranlarında aynı ortak bileşenle sunulur. Yalnızca ortak anahtarla HMAC doğrulaması yapılmış ve son 8 saniye içinde geçerli trafik/heartbeat gözlenmiş istasyonlar listelenir. RTT yalnız heartbeat yanıtı veren uyumlu eşlerde ölçülür; AP isolation/multicast durumu `Doğrulanmadı` gösterilir.
+- Wi‑Fi/hotspot yokluğu, yerel radyo servisinin hazır olması ve doğrulanmış eş bulunması birbirinden ayrı durumlar olarak gösterilir. Yerel servis hazır olması veya Wi‑Fi bağlantısı tek başına eş bulunduğu anlamına gelmez.
 
 ## Arazi
 
 - Harita tab ve üst HUD arasındaki kullanılabilir yüksekliği kaplar. Yarı saydam yüzen kontroller zoom, katman bilgisi, koordinat ve harici açma/kopyalama sunar.
-- Varsayılan merkez 37.57639, 36.35056 Andırın'dır. OpenTopoMap çevrimiçi raster karoları kullanılır.
-- Paylaşılan pinler alınmış konum mesajlarından, GPS işareti yalnızca kullanıcı isteğiyle alınmış foreground fix'ten gelir. Doğruluk halkası fix doğruluğunu temsil eder.
+- Varsayılan merkez 37.57639, 36.35056 Andırın'dır. OpenTopoMap çevrimiçi raster karoları kullanır.
+- Mesajla gönderilen tek seferlik konum ve canlı konum birbirinden ayrıdır. Canlı paylaşım varsayılan olarak kapalıdır; kullanıcı Arazi ekranında açıkça başlatır ve istediği an durdurur. Android yalnız kullanım sırasında konum izni ister; uygulama arka plan konum izni talep etmez. Kullanıcı görünür uygulama ekranındayken başlatılan konum foreground service'i devam eden Android bildirimiyle çalışır ve uygulama arka plana geçse de paylaşım kullanıcı durdurana veya radyo oturumu kapanana kadar sürebilir.
+- Canlı peer pinleri yalnızca aynı anda aktif, HMAC doğrulanmış istasyon listesindeki eşlere aittir; eş etkinliğini kaybedince pin anında silinir. Eş aktif kalsa bile son konum alımının üzerinden 15 saniye geçerse pin geçici telemetri state'inden temizlenir; bu, konum bildirimi kesildiğinde eski konumu canlıymış gibi göstermemek için ürünün başlangıç tazelik eşiğidir. Canlı konum güncellemeleri mesaj geçmişi veya okunmamış sayacı oluşturmaz. Kendi konum işareti yalnızca foreground fix veya opt-in canlı konum olaylarından beslenir; doğruluk halkası ölçülen doğruluğu temsil eder.
 - Mesafe/kerteriz yalnızca mevcut fix ile seçilmiş paylaşılan pin birlikte varsa gösterilir. Cihaz heading'i veya çevrimdışı karo cache'i varsayılmaz.
-- Çevrimdışı durumu açıkça `karolar indirilmedi / garanti yok` şeklinde gösterilir. Arka plan konum takibi yapılmaz.
+- Çevrimdışı durumu açıkça `karolar indirilmedi / garanti yok` şeklinde gösterilir. Canlı paylaşım kapalıyken konum takibi yapılmaz; açıkken görünür foreground-service bildirimiyle opt-in güncellemeler gönderilir.
 
 ## Mesajlar
 
 - Hızlı taslaklar: `TAMAM`, `BEKLEMEDE`, `KONUMA GEÇ`, `ACİL DURUM`. Bir şablona dokunmak göndermez; taslağa yazar.
 - Koordinat kartı harita uygulamasında açılabilir veya panoya kopyalanabilir. HMAC rozeti paket doğrulamasını belirtir.
 - HMAC içerik gizliliği sağlamaz. AES-GCM yalnızca Ayarlar'da açılmışsa kullanılır.
-- Sekmede okunmamış mesaj sayacı gösterilir ve Mesajlar açılınca okunmuş olarak işaretlenir. Teslim alındısı üretilmez.
+- Sekmede okunmamış mesaj sayacı gösterilir ve Mesajlar açılınca okunmuş olarak işaretlenir. Teslim alındısı üretilmez. Canlı konum telemetrisi mesaj/unread üretmez.
+- Aktif cihaz paneli, mesajlardan bağımsız olarak yalnızca doğrulanmış güncel istasyon telemetrisini gösterir.
 
 ## Ayarlar ve anahtar paylaşımı
 
@@ -44,7 +47,7 @@ Dört sekme `Telsiz`, `Arazi`, `Mesajlar` ve `Ayarlar` olarak kalır. Koyu saha 
 
 ## Protokol ve güvenlik
 
-Varsayılan grup `239.255.42.1`, UDP portu `42190`'dur. Paket sınırı dış HMAC etiketi dahil 1.200 bayttır. Şifreleme kapalıyken v2 HMAC'li açık paket, açıkken v3 AES-256-GCM + dış HMAC paket kullanılır. Şifreli payload 12 bayt nonce, ciphertext ve 16 bayt GCM etiketinden oluşur. Ayrıntılar `architecture.md` içindedir.
+Varsayılan grup `239.255.42.1`, UDP portu `42190`'dur. Paket sınırı dış HMAC etiketi dahil 1.200 bayttır. Şifreleme kapalıyken v2 HMAC'li açık paket, açıkken v3 AES-256-GCM + dış HMAC paket kullanılır. Şifreli payload 12 bayt nonce, ciphertext ve 16 bayt GCM etiketi içerir. Ayrıntılar `architecture.md` içindedir.
 
 HMAC ortak anahtarı bilen bir katılımcıdan gelen paket bütünlüğünü doğrular; tek başına şifreleme veya güçlü istasyon kimliği sağlamaz. Ortak anahtarı bilen bir katılımcı başka ID kullanabilir. Anahtar rotasyonu, per-station key, ileri gizlilik, kalıcı replay defteri ve timestamp yaş reddi yoktur. İstemciler v2/v3 ayarında uyumlu olmalıdır.
 
@@ -55,5 +58,5 @@ Sıra sayacı her paket türü ve oturum için ayrı unsigned 32 bit sayaçtır.
 - `pnpm check`, `pnpm test`, `pnpm lint` ve `pnpm exec expo install --check` proje içi doğrulamalardır.
 - Kotlin/JUnit kaynak testleri bulunur. Bu çalışma ortamında Android SDK, Gradle/adb ve cihaz olmadığı için Kotlin derlemesi, JUnit çalıştırması ve saha kabulü yapılmış değildir.
 - Özel Android build ve iki gerçek cihaz gereklidir. Web/Expo Go yalnız UI/demo davranışıdır.
-- Multicast router/AP yalıtımı, ekran kilidi, OEM pil davranışı, ses seviyesi/efektler ve PTT cutoff gerçek cihazlarda test edilmelidir.
+- Multicast router/AP yalıtımı, ekran kilidi, OEM pil davranışı, ses seviyesi/efektler, konum izin akışı ve PTT cutoff gerçek cihazlarda test edilmelidir.
 - Gerçek Opus/JNI, hardware PTT garantisi, relay, teslim alındısı ve yaşam güvenliği sertifikası kapsam dışıdır.

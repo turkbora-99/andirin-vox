@@ -4,6 +4,6 @@
       android:name="expo.modules.voxradio.ptt.PttForegroundService"
       android:exported="false"
       android:stopWithTask="false"
-      android:foregroundServiceType="microphone|mediaPlayback" />
+      android:foregroundServiceType="microphone|mediaPlayback|location" />
   </application>
 </manifest>

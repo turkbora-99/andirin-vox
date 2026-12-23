@@ -12,7 +12,7 @@ import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.SecretKeySpec
 
 enum class FrameType(val id: Int) {
-  START(1), AUDIO(2), END(3), HEARTBEAT(4), TEXT(5), LOCATION(6);
+  START(1), AUDIO(2), END(3), HEARTBEAT(4), TEXT(5), LOCATION(6), LIVE_LOCATION(7);
 
   companion object {
     fun fromId(id: Int): FrameType? = entries.firstOrNull { it.id == id }

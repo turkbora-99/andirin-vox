@@ -77,6 +77,21 @@ class RadioProtocolTest {
   }
 
   @Test
+  fun `round trips an authenticated live location frame`() {
+    val payload = RadioProtocol.locationPayload(37.57639, 36.35056, 5.0, 1040.0)
+    val packet = RadioPacket(FrameType.LIVE_LOCATION, 2, 17, 1_700_000_000_123, "station-live", payload, 0x10203040L)
+    val encoded = RadioProtocol.encode(packet, secret, encryptionEnabled = true)
+    val decoded = RadioProtocol.decode(encoded, secret, encryptionEnabled = true)
+
+    assertEquals(FrameType.LIVE_LOCATION, decoded?.type)
+    assertEquals(packet.senderId, decoded?.senderId)
+    assertEquals(packet.sessionId, decoded?.sessionId)
+    assertEquals(payload.toList(), decoded?.payload?.toList())
+    assertEquals(37.57639, RadioProtocol.parseLocation(decoded!!.payload)?.get("latitude"))
+    assertNull(RadioProtocol.decode(encoded, secret, encryptionEnabled = false))
+  }
+
+  @Test
   fun `rejects malformed UTF-8 instead of replacing it`() {
     assertEquals(null, RadioProtocol.decodeUtf8(byteArrayOf(0xc3.toByte(), 0x28)))
     assertEquals("Dağ", RadioProtocol.decodeUtf8("Dağ".toByteArray(Charsets.UTF_8)))

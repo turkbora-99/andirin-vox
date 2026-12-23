@@ -17,6 +17,9 @@ import android.media.MediaRecorder
 import android.media.audiofx.AcousticEchoCanceler
 import android.media.audiofx.AutomaticGainControl
 import android.media.audiofx.NoiseSuppressor
+import android.location.Location
+import android.location.LocationListener
+import android.location.LocationManager
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
@@ -54,6 +57,8 @@ class PttForegroundService : Service() {
     const val ACTION_PTT_UP = "expo.modules.voxradio.PTT_UP"
     const val ACTION_SEND_TEXT = "expo.modules.voxradio.SEND_TEXT"
     const val ACTION_SEND_LOCATION = "expo.modules.voxradio.SEND_LOCATION"
+    const val ACTION_LIVE_LOCATION_START = "expo.modules.voxradio.LIVE_LOCATION_START"
+    const val ACTION_LIVE_LOCATION_STOP = "expo.modules.voxradio.LIVE_LOCATION_STOP"
 
     const val EXTRA_GROUP = "group"
     const val EXTRA_PORT = "port"
@@ -102,6 +107,8 @@ class PttForegroundService : Service() {
   @Volatile private var activeSpeakerSessionId: Long? = null
   @Volatile private var sessionId = 0L
   @Volatile private var transmitting = false
+  @Volatile private var liveLocationListener: LocationListener? = null
+  @Volatile private var liveLocationSharing = false
   @Volatile private var currentState = "IDLE"
   @Volatile private var txStartedElapsedMs = 0L
   @Volatile private var lastAudioLevelEmitMs = 0L
@@ -137,10 +144,16 @@ class PttForegroundService : Service() {
           ACTION_PTT_UP -> endTransmit("IDLE")
           ACTION_SEND_TEXT -> sendText(command.getStringExtra(EXTRA_TEXT).orEmpty())
           ACTION_SEND_LOCATION -> sendLocation(command)
+          ACTION_LIVE_LOCATION_START -> startLiveLocation()
+          ACTION_LIVE_LOCATION_STOP -> stopLiveLocation()
         }
       } catch (error: Exception) {
         if (command.action == ACTION_START) failSession(error.message ?: "Telsiz oturumu başlatılamadı")
-        else emitStatus("ERROR", error.message ?: "Telsiz komutu tamamlanamadı")
+        else if (command.action == ACTION_LIVE_LOCATION_START) {
+          val detail = error.message ?: "Canlı konum paylaşımı başlatılamadı"
+          stopLiveLocation(detail, error = true)
+          emitStatus("WARNING", detail)
+        } else emitStatus("ERROR", error.message ?: "Telsiz komutu tamamlanamadı")
       }
     }
     return START_NOT_STICKY
@@ -158,6 +171,81 @@ class PttForegroundService : Service() {
     } else {
       startForeground(NOTIFICATION_ID, notification)
     }
+  }
+
+  private fun promoteLocationForeground() {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+      startForeground(
+        NOTIFICATION_ID,
+        buildNotification("Kanal $channel · canlı konum paylaşımı açık"),
+        ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE or ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK or ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION,
+      )
+    } else {
+      startForeground(NOTIFICATION_ID, buildNotification("Kanal $channel · canlı konum paylaşımı açık"))
+    }
+  }
+
+  private fun demoteLocationForeground() {
+    if (!running) return
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+      startForeground(
+        NOTIFICATION_ID,
+        buildNotification("Kanal $channel · canlı konum kapalı"),
+        ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE or ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK,
+      )
+    } else {
+      updateNotification("Kanal $channel · canlı konum kapalı")
+    }
+  }
+
+  private fun startLiveLocation() {
+    if (!running) throw IllegalStateException("Önce yerel radyo oturumunu açın.")
+    if (liveLocationSharing) return
+    if (checkSelfPermission(android.Manifest.permission.ACCESS_FINE_LOCATION) != android.content.pm.PackageManager.PERMISSION_GRANTED &&
+      checkSelfPermission(android.Manifest.permission.ACCESS_COARSE_LOCATION) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+      throw SecurityException("Canlı konum için uygulama kullanımdayken konum izni verin.")
+    }
+    val manager = getSystemService(LOCATION_SERVICE) as LocationManager
+    val providers = listOf(LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER).filter { provider ->
+      try { manager.isProviderEnabled(provider) } catch (_: Exception) { false }
+    }
+    if (providers.isEmpty()) throw IllegalStateException("Konum servisi kapalı; Android Konum ayarını açın.")
+    promoteLocationForeground()
+    val listener = object : LocationListener {
+      override fun onLocationChanged(location: Location) {
+        if (!liveLocationSharing || !running) return
+        val accuracy = if (location.hasAccuracy()) location.accuracy.toDouble() else null
+        val altitude = if (location.hasAltitude()) location.altitude else null
+        postService {
+          if (!liveLocationSharing || !running) return@postService
+          try {
+            val payload = RadioProtocol.locationPayload(location.latitude, location.longitude, accuracy, altitude)
+            sendFrame(FrameType.LIVE_LOCATION, payload)
+            RadioEventHub.emit("onLocalLiveLocation", mapOf(
+              "latitude" to location.latitude, "longitude" to location.longitude,
+              "accuracyM" to accuracy, "altitudeM" to altitude,
+              "senderId" to senderId, "timestampMs" to location.time, "channel" to channel,
+            ))
+          } catch (error: Exception) {
+            emitStatus("WARNING", error.message ?: "Canlı konum paketi gönderilemedi")
+          }
+        }
+      }
+    }
+    liveLocationListener = listener
+    liveLocationSharing = true
+    providers.forEach { provider -> manager.requestLocationUpdates(provider, 5_000L, 5f, listener, android.os.Looper.getMainLooper()) }
+    updateNotification("Kanal $channel · canlı konum paylaşımı açık")
+    RadioEventHub.emit("onLocationSharingStatus", mapOf("enabled" to true, "detail" to "Canlı konum eş istasyonlara yayınlanıyor"))
+  }
+
+  private fun stopLiveLocation(detail: String = "Canlı konum paylaşımı kapalı", error: Boolean = false) {
+    val listener = liveLocationListener
+    liveLocationListener = null
+    liveLocationSharing = false
+    try { if (listener != null) (getSystemService(LOCATION_SERVICE) as LocationManager).removeUpdates(listener) } catch (_: Exception) { }
+    try { demoteLocationForeground() } catch (_: Exception) { updateNotification("Kanal $channel · canlı konum kapalı") }
+    RadioEventHub.emit("onLocationSharingStatus", mapOf("enabled" to false, "detail" to detail, "error" to error))
   }
 
   private fun readSession(intent: Intent) {
@@ -457,6 +545,14 @@ class PttForegroundService : Service() {
           "channel" to packet.channel,
         ))
       }
+      FrameType.LIVE_LOCATION -> {
+        val location = RadioProtocol.parseLocation(packet.payload) ?: return
+        RadioEventHub.emit("onLiveLocation", location + mapOf(
+          "senderId" to packet.senderId,
+          "timestampMs" to packet.timestampMs,
+          "channel" to packet.channel,
+        ))
+      }
     }
   }
 
@@ -674,6 +770,7 @@ class PttForegroundService : Service() {
   }
 
   private fun releaseResources() {
+    stopLiveLocation()
     transmitting = false
     releaseCapture()
     releaseAudioEffects()

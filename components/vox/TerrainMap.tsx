@@ -12,7 +12,13 @@ const MIN_ZOOM = 7;
 const MAX_ZOOM = 17;
 const TILE_HOSTS = ["a", "b", "c"];
 
-type SharedLocationPin = { id: string; name: string; location: SharedLocation };
+type SharedLocationPin = { id: string; name: string; location: SharedLocation; isLive?: boolean; receivedAtMs?: number };
+
+function liveAge(timestampMs: number | undefined, now: number) {
+  if (!timestampMs || !Number.isFinite(timestampMs)) return "—";
+  const seconds = Math.floor(Math.max(0, now - timestampMs) / 1_000);
+  return seconds < 2 ? "şimdi" : `${seconds} sn`;
+}
 
 function project(latitude: number, longitude: number, zoom: number) {
   const scale = TILE_SIZE * 2 ** zoom;
@@ -60,9 +66,12 @@ export function TerrainMap({
   sharedLocations = [],
   selectedLocation = null,
   selectedName = null,
+  liveLocationSharing = false,
+  liveLocationPending = false,
   onCenter,
   onSelectLocation,
   onRequestLocation,
+  onToggleLiveLocation,
   onCopyLocation,
   onOpenLocation,
 }: {
@@ -70,9 +79,12 @@ export function TerrainMap({
   sharedLocations?: SharedLocationPin[];
   selectedLocation?: SharedLocation | null;
   selectedName?: string | null;
+  liveLocationSharing?: boolean;
+  liveLocationPending?: boolean;
   onCenter?: (center: { latitude: number; longitude: number }) => void;
-  onSelectLocation?: (location: SharedLocation, name: string) => void;
+  onSelectLocation?: (location: SharedLocation, name: string, pinId: string) => void;
   onRequestLocation?: () => void;
+  onToggleLiveLocation?: () => void;
   onCopyLocation?: (location: SharedLocation) => void;
   onOpenLocation?: (location: SharedLocation) => void;
 }) {
@@ -80,10 +92,15 @@ export function TerrainMap({
   const [zoom, setZoom] = useState(INITIAL_ZOOM);
   const [viewport, setViewport] = useState({ width: 0, height: 0 });
   const [tilesUnavailable, setTilesUnavailable] = useState(false);
+  const [now, setNow] = useState(0);
   const dragOrigin = useRef<{ x: number; y: number } | null>(null);
   const dragZoom = useRef(INITIAL_ZOOM);
   const viewRef = useRef({ center, zoom });
   useEffect(() => { viewRef.current = { center, zoom }; }, [center, zoom]);
+  useEffect(() => {
+    const timer = setInterval(() => setNow(Date.now()), 1_000);
+    return () => clearInterval(timer);
+  }, []);
   const scaleTiles = 2 ** zoom;
   const centerWorld = project(center.latitude, center.longitude, zoom);
   const metersPerPixel = (156543.03392 * Math.cos((center.latitude * Math.PI) / 180)) / scaleTiles;
@@ -195,12 +212,15 @@ export function TerrainMap({
           <Pressable
             key={pin.id}
             accessibilityRole="button"
-            accessibilityLabel={`${pin.name} konumu, ${formatCoordinates(pin.location.latitude, pin.location.longitude)}`}
-            onPress={() => onSelectLocation?.(pin.location, pin.name)}
+            accessibilityLabel={`${pin.isLive ? "Canlı " : ""}${pin.name} konumu, ${formatCoordinates(pin.location.latitude, pin.location.longitude)}${pin.isLive ? `, doğruluk ±${pin.location.accuracyM == null ? "bilinmiyor" : `${Math.round(pin.location.accuracyM)} metre`}, ${liveAge(pin.receivedAtMs, now)} önce güncellendi` : ""}`}
+            onPress={() => onSelectLocation?.(pin.location, pin.name, pin.id)}
             style={[styles.sharedPin, { left: point.x - 12, top: point.y - 30 }]}
           >
-            <View style={styles.sharedPinHead}><Ionicons name="location-sharp" size={19} color={Vox.background} /></View>
-            <View style={styles.pinLabel}><Text numberOfLines={1} style={styles.pinLabelText}>{pin.name}</Text></View>
+            <View style={[styles.sharedPinHead, pin.isLive && styles.livePinHead]}><Ionicons name={pin.isLive ? "radio" : "location-sharp"} size={pin.isLive ? 15 : 19} color={Vox.background} /></View>
+            <View style={[styles.pinLabel, pin.isLive && styles.livePinLabel]}>
+              <Text numberOfLines={1} style={[styles.pinLabelText, pin.isLive && styles.livePinLabelText]}>{pin.isLive ? `CANLI · ${pin.name}` : pin.name}</Text>
+              {pin.isLive ? <Text style={styles.livePinDetail}>±{pin.location.accuracyM == null ? "—" : `${Math.round(pin.location.accuracyM)} m`} · {liveAge(pin.receivedAtMs, now)}</Text> : null}
+            </View>
           </Pressable>
         );
       })}
@@ -238,6 +258,20 @@ export function TerrainMap({
         </Pressable>
         <Pressable
           accessibilityRole="button"
+          accessibilityLabel={liveLocationSharing ? "Canlı konum paylaşımını durdur" : liveLocationPending ? "Canlı konum isteği bekleniyor" : "Canlı konum paylaşımını başlat"}
+          accessibilityHint="Ayrı kullanıcı izni gerektirir; durdurana veya radyo oturumu kapanana kadar güncel konumunuzu aktif eşlere gönderir."
+          accessibilityState={{ disabled: liveLocationPending, selected: liveLocationSharing }}
+          disabled={liveLocationPending}
+          onPress={onToggleLiveLocation}
+          style={[styles.liveLocationButton, liveLocationSharing && styles.liveLocationButtonOn, liveLocationPending && styles.pendingButton]}
+        >
+          <Ionicons name={liveLocationSharing ? "radio" : "radio-outline"} size={15} color={liveLocationSharing ? Vox.background : Vox.coral} />
+          <Text style={[styles.liveLocationText, liveLocationSharing && styles.liveLocationTextOn]}>
+            {liveLocationPending ? "BEKLENİYOR" : liveLocationSharing ? "CANLI · DURDUR" : "CANLI PAYLAŞ"}
+          </Text>
+        </Pressable>
+        <Pressable
+          accessibilityRole="button"
           accessibilityLabel={marker ? "Son konuma ortala" : "Andırın merkezine ortala"}
           onPress={() => {
             const target = marker ? { latitude: marker.latitude, longitude: marker.longitude } : ANDIRIN_CENTER;
@@ -262,7 +296,7 @@ export function TerrainMap({
 
       <View style={styles.locationDock}>
         <View style={styles.coordinateCopy}>
-          <Text numberOfLines={1} style={styles.coordinateTitle}>{selectedName ? `PAYLAŞILAN · ${selectedName}` : marker ? "SON İSTENEN KONUM" : "HARİTA MERKEZİ"}</Text>
+          <Text numberOfLines={1} style={styles.coordinateTitle}>{selectedName ? `PAYLAŞILAN · ${selectedName}` : liveLocationSharing ? "CANLI KONUMUM" : marker ? "SON İSTENEN KONUM" : "HARİTA MERKEZİ"}</Text>
           <Text style={styles.coordinateText}>{formatCoordinates(activeTarget.latitude, activeTarget.longitude)}</Text>
         </View>
         <View style={styles.scaleBadge}><View style={styles.scaleLine} /><Text style={styles.scaleText}>{scaleLabel}</Text></View>
@@ -295,6 +329,11 @@ const styles = StyleSheet.create({
   controlButton: { width: 36, height: 34, alignItems: "center", justifyContent: "center" },
   controlDivider: { width: 1, height: 21, backgroundColor: "#FFFFFF22" },
   locationRequestButton: { minHeight: 34, flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 6, borderRadius: 10, paddingHorizontal: 9, backgroundColor: "#071018E8", borderColor: "#FFFFFF30", borderWidth: 1 },
+  liveLocationButton: { minHeight: 34, flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 6, borderRadius: 10, paddingHorizontal: 9, backgroundColor: "#071018E8", borderColor: `${Vox.coral}88`, borderWidth: 1 },
+  liveLocationButtonOn: { backgroundColor: Vox.coral, borderColor: Vox.coral },
+  pendingButton: { opacity: 0.55 },
+  liveLocationText: { color: Vox.coral, fontSize: 8, fontWeight: "900", letterSpacing: 0.45 },
+  liveLocationTextOn: { color: Vox.background },
   locationRequestText: { color: Vox.text, fontSize: 8, fontWeight: "900", letterSpacing: 0.5 },
   recenterButton: { minHeight: 32, flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 6, borderRadius: 10, paddingHorizontal: 9, backgroundColor: "#071018E8", borderColor: "#FFFFFF30", borderWidth: 1 },
   centerCrosshair: { position: "absolute", left: "50%", top: "50%", width: 0, height: 0, alignItems: "center", justifyContent: "center" },
@@ -306,8 +345,12 @@ const styles = StyleSheet.create({
   currentMarkerHead: { width: 30, height: 30, borderRadius: 16, backgroundColor: Vox.cyan, alignItems: "center", justifyContent: "center", borderColor: "#071018", borderWidth: 2 },
   sharedPin: { position: "absolute", zIndex: 4, width: 26, height: 36, alignItems: "center" },
   sharedPinHead: { width: 25, height: 25, borderRadius: 13, backgroundColor: Vox.lime, alignItems: "center", justifyContent: "center", borderColor: "#071018", borderWidth: 2 },
+  livePinHead: { backgroundColor: Vox.cyan },
   pinLabel: { position: "absolute", left: 22, top: 2, maxWidth: 94, borderRadius: 6, paddingHorizontal: 5, paddingVertical: 3, backgroundColor: "#071018E8", borderColor: `${Vox.lime}66`, borderWidth: 1 },
   pinLabelText: { color: Vox.text, fontSize: 8, fontWeight: "800" },
+  livePinLabel: { maxWidth: 138, borderColor: `${Vox.cyan}88` },
+  livePinLabelText: { color: Vox.cyan, fontSize: 8, fontWeight: "900" },
+  livePinDetail: { color: Vox.text, fontSize: 7, fontWeight: "700", marginTop: 2 },
   routeCapsule: { position: "absolute", left: 10, right: 10, bottom: 74, minHeight: 31, flexDirection: "row", alignItems: "center", gap: 7, borderRadius: 10, paddingHorizontal: 9, paddingVertical: 6, backgroundColor: "#071018E8", borderColor: `${Vox.cyan}77`, borderWidth: 1 },
   routeText: { color: Vox.text, fontSize: 10, fontWeight: "900", fontVariant: ["tabular-nums"] },
   routeName: { flex: 1, color: Vox.muted, fontSize: 8, textAlign: "right", fontWeight: "800" },

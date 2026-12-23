@@ -8,9 +8,10 @@ import { Linking, PermissionsAndroid, Platform } from "react-native";
 import { utf8ToBytes } from "@noble/hashes/utils";
 
 import { getNativeRadio } from "@/lib/vox-radio";
+import { retainActiveLiveLocations, retainFreshActiveLiveLocations, type LivePeerLocation } from "@/lib/live-location";
 import { hasValidCommonKey, MIN_COMMON_KEY_BYTES } from "@/lib/radio-key";
 import { PttStateMachine, type PttState } from "@/src/ptt/state-machine";
-import type { VoxRadioLocation, VoxRadioMessage } from "@/modules/vox-radio/src/VoxRadio.types";
+import type { VoxRadioLocation, VoxRadioMessage, WifiStatus } from "@/modules/vox-radio/src/VoxRadio.types";
 
 type ConnectionMode = "disconnected" | "native" | "demo";
 type RadioSettings = { alias: string; stationId: string; group: string; port: number; channel: number; encryptionEnabled: boolean };
@@ -68,6 +69,10 @@ type RadioContextValue = {
   txStartedAt: number | null;
   unreadCount: number;
   stations: StationTelemetry[];
+  wifiStatus: WifiStatus | null;
+  liveLocations: Record<string, LivePeerLocation>;
+  locationSharing: boolean;
+  locationSharingPending: boolean;
   audioTelemetry: AudioTelemetry | null;
   messages: ChatMessage[];
   currentLocation: SharedLocation | null;
@@ -80,6 +85,8 @@ type RadioContextValue = {
   endTalk: () => void;
   sendText: (text: string) => boolean;
   shareCurrentLocation: () => Promise<SharedLocation | null>;
+  startLiveLocation: () => Promise<void>;
+  stopLiveLocation: () => void;
   copyLocation: (location?: SharedLocation | null) => Promise<void>;
   openLocation: (location: SharedLocation) => Promise<void>;
   markMessagesRead: () => void;
@@ -101,6 +108,10 @@ export function RadioProvider({ children }: PropsWithChildren) {
   const [txStartedAt, setTxStartedAt] = useState<number | null>(null);
   const [unreadCount, setUnreadCount] = useState(0);
   const [stations, setStations] = useState<StationTelemetry[]>([]);
+  const [wifiStatus, setWifiStatus] = useState<WifiStatus | null>(null);
+  const [liveLocations, setLiveLocations] = useState<Record<string, LivePeerLocation>>({});
+  const [locationSharing, setLocationSharing] = useState(false);
+  const [locationSharingPending, setLocationSharingPending] = useState(false);
   const [audioTelemetry, setAudioTelemetry] = useState<AudioTelemetry | null>(null);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [currentLocation, setCurrentLocation] = useState<SharedLocation | null>(null);
@@ -142,7 +153,18 @@ export function RadioProvider({ children }: PropsWithChildren) {
   }, [showToast]);
 
   useEffect(() => {
+    const expiryTimer = setInterval(() => {
+      const now = Date.now();
+      setLiveLocations((current) => retainFreshActiveLiveLocations(current, Object.keys(current), now));
+    }, 5_000);
+    return () => clearInterval(expiryTimer);
+  }, []);
+
+  useEffect(() => {
     if (!native) return;
+    const initialWifiTimer = setTimeout(() => {
+      try { setWifiStatus(native.getWifiStatus()); } catch { setWifiStatus(null); }
+    }, 0);
     const statusSub = native.addListener("onStatus", (event) => {
       if (validPttState(event.state)) setPttState(event.state);
       setCurrentSpeaker(event.connected ? event.speakerName ?? event.speakerId ?? null : null);
@@ -152,7 +174,7 @@ export function RadioProvider({ children }: PropsWithChildren) {
         void AsyncStorage.setItem(LAST_SPEAKER_KEY, speaker).catch(() => undefined);
       }
       if (event.state === "TRANSMITTING") setTxStartedAt((current) => current ?? Date.now());
-      else setTxStartedAt(null);
+      else if (validPttState(event.state)) setTxStartedAt(null);
       setConnected(event.connected);
       if (event.connected && event.state === "IDLE" && event.detail === "Multicast hazır") {
         setLocalReady(true);
@@ -164,9 +186,15 @@ export function RadioProvider({ children }: PropsWithChildren) {
         setPttState("IDLE");
         setCurrentSpeaker(null);
         setTxStartedAt(null);
-        if (!event.connected) setStations([]);
+        if (!event.connected) {
+          setStations([]);
+          setLiveLocations({});
+          setLocationSharing(false);
+          setLocationSharingPending(false);
+        }
         if (event.detail) showToast(event.detail);
       }
+      if (event.state === "WARNING" && event.detail) showToast(event.detail);
       if (!event.connected) setConnectionMode("disconnected");
     });
     const messageSub = native.addListener("onMessage", (event) => {
@@ -180,9 +208,31 @@ export function RadioProvider({ children }: PropsWithChildren) {
       setMessages((list) => [{ id: newMessageId(), senderId: event.senderId, senderName: event.senderId, text: "Konum paylaştı", timestampMs: event.timestampMs, local: false, location }, ...list].slice(0, 100));
       setUnreadCount((count) => count + 1);
     });
+    const liveLocationSub = native.addListener("onLiveLocation", (event) => {
+      if (event.senderId === settings.stationId) return;
+      const location = normalizeLocation(event);
+      setLiveLocations((current) => ({ ...current, [event.senderId]: { ...location, senderId: event.senderId, receivedAtMs: Date.now() } }));
+    });
+    const localLiveLocationSub = native.addListener("onLocalLiveLocation", (event) => {
+      if (event.senderId !== settings.stationId) return;
+      setCurrentLocation(normalizeLocation(event));
+    });
+    const locationSharingSub = native.addListener("onLocationSharingStatus", (event) => {
+      setLocationSharingPending(false);
+      setLocationSharing(event.enabled);
+      if (event.error) showToast(event.detail || "Canlı konum paylaşımı başlatılamadı.");
+    });
     const audioSub = native.addListener("onAudioLevel", (event) => setAudioTelemetry(event));
-    const stationsSub = native.addListener("onStations", (event) => setStations(event.stations));
-    return () => { statusSub.remove(); messageSub.remove(); locationSub.remove(); audioSub.remove(); stationsSub.remove(); };
+    const stationsSub = native.addListener("onStations", (event) => {
+      setStations(event.stations);
+      setLiveLocations((current) => retainActiveLiveLocations(current, event.stations.map((station) => station.senderId)));
+    });
+    const wifiSub = native.addListener("onWifiStatus", (event) => setWifiStatus(event));
+    return () => {
+      clearTimeout(initialWifiTimer);
+      statusSub.remove(); messageSub.remove(); locationSub.remove(); liveLocationSub.remove();
+      localLiveLocationSub.remove(); locationSharingSub.remove(); audioSub.remove(); stationsSub.remove(); wifiSub.remove();
+    };
   }, [native, settings.stationId, showToast]);
 
   const saveSettings = useCallback(async (next: RadioSettings, secret: string) => {
@@ -268,6 +318,9 @@ export function RadioProvider({ children }: PropsWithChildren) {
     setCurrentSpeaker(null);
     setTxStartedAt(null);
     setStations([]);
+    setLiveLocations({});
+    setLocationSharing(false);
+    setLocationSharingPending(false);
     setAudioTelemetry(null);
     showToast("Radyo oturumu kapatıldı.");
   }, [native, showToast]);
@@ -341,6 +394,45 @@ export function RadioProvider({ children }: PropsWithChildren) {
     }
   }, [connected, connectionMode, localReady, native, settings, showToast]);
 
+  const startLiveLocation = useCallback(async () => {
+    if (locationSharing || locationSharingPending) return;
+    if (!connected || connectionMode !== "native" || !localReady) {
+      showToast("Canlı konum için Android yerel radyo oturumunu açıp servisin hazır olmasını bekleyin.");
+      return;
+    }
+    if (Platform.OS !== "android" || !native) {
+      showToast("Canlı konum yalnızca Android native derlemesinde kullanılabilir.");
+      return;
+    }
+    try {
+      let permission = await Location.getForegroundPermissionsAsync();
+      if (permission.status !== "granted") permission = await Location.requestForegroundPermissionsAsync();
+      if (permission.status !== "granted") {
+        showToast("Kullanım sırasında konum izni verilmedi; canlı konum başlatılmadı.");
+        return;
+      }
+      setLocationSharingPending(true);
+      native.startLiveLocation();
+    } catch (error) {
+      setLocationSharingPending(false);
+      showToast(error instanceof Error ? `Canlı konum başlatılamadı: ${error.message}` : "Canlı konum başlatılamadı.");
+    }
+  }, [connected, connectionMode, localReady, locationSharing, locationSharingPending, native, showToast]);
+
+  const stopLiveLocation = useCallback(() => {
+    if (!native || connectionMode !== "native") {
+      setLocationSharing(false);
+      setLocationSharingPending(false);
+      return;
+    }
+    setLocationSharingPending(true);
+    try { native.stopLiveLocation(); }
+    catch (error) {
+      setLocationSharingPending(false);
+      showToast(error instanceof Error ? `Canlı konum durdurulamadı: ${error.message}` : "Canlı konum durdurulamadı.");
+    }
+  }, [connectionMode, native, showToast]);
+
   const copyLocation = useCallback(async (location = currentLocation) => {
     if (!location) { showToast("Kopyalanacak konum yok."); return; }
     await Clipboard.setStringAsync(formatCoordinates(location.latitude, location.longitude));
@@ -357,10 +449,10 @@ export function RadioProvider({ children }: PropsWithChildren) {
 
   const value = useMemo<RadioContextValue>(() => ({
     settings, setSettings, channelSecret, setChannelSecret, saveSettings,
-    connectionMode, connected, localReady, nativeAvailable, pttState, currentSpeaker, lastSpeaker, txStartedAt, unreadCount, stations, audioTelemetry, messages, currentLocation,
+    connectionMode, connected, localReady, nativeAvailable, pttState, currentSpeaker, lastSpeaker, txStartedAt, unreadCount, stations, wifiStatus, liveLocations, locationSharing, locationSharingPending, audioTelemetry, messages, currentLocation,
     toast, showToast, dismissToast, connect, disconnect, beginTalk, endTalk, sendText,
-    shareCurrentLocation, copyLocation, openLocation, markMessagesRead,
-  }), [settings, channelSecret, saveSettings, connectionMode, connected, localReady, nativeAvailable, pttState, currentSpeaker, lastSpeaker, txStartedAt, unreadCount, stations, audioTelemetry, messages, currentLocation, toast, showToast, dismissToast, connect, disconnect, beginTalk, endTalk, sendText, shareCurrentLocation, copyLocation, openLocation, markMessagesRead]);
+    shareCurrentLocation, startLiveLocation, stopLiveLocation, copyLocation, openLocation, markMessagesRead,
+  }), [settings, channelSecret, saveSettings, connectionMode, connected, localReady, nativeAvailable, pttState, currentSpeaker, lastSpeaker, txStartedAt, unreadCount, stations, wifiStatus, liveLocations, locationSharing, locationSharingPending, audioTelemetry, messages, currentLocation, toast, showToast, dismissToast, connect, disconnect, beginTalk, endTalk, sendText, shareCurrentLocation, startLiveLocation, stopLiveLocation, copyLocation, openLocation, markMessagesRead]);
 
   return <RadioContext.Provider value={value}>{children}</RadioContext.Provider>;
 }

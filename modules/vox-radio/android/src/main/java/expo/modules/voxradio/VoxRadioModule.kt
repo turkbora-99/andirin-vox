@@ -1,20 +1,63 @@
 package expo.modules.voxradio
 
+import android.content.Context
 import android.content.Intent
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import androidx.core.content.ContextCompat
 import expo.modules.voxradio.ptt.PttForegroundService
+import expo.modules.kotlin.Promise
 import expo.modules.kotlin.modules.Module
 import expo.modules.kotlin.modules.ModuleDefinition
 
 class VoxRadioModule : Module() {
   private val eventListener: (String, Map<String, Any?>) -> Unit = { name, payload -> sendEvent(name, payload) }
+  private var connectivityManager: ConnectivityManager? = null
+  private var wifiCallback: ConnectivityManager.NetworkCallback? = null
 
   override fun definition() = ModuleDefinition {
     Name("VoxRadio")
-    Events("onStatus", "onMessage", "onLocation", "onAudioLevel", "onStations")
+    Events("onStatus", "onMessage", "onLocation", "onLiveLocation", "onLocalLiveLocation", "onLocationSharingStatus", "onAudioLevel", "onStations", "onHotspotStatus", "onWifiStatus")
 
-    OnCreate { RadioEventHub.add(eventListener) }
-    OnDestroy { RadioEventHub.remove(eventListener) }
+    OnCreate {
+      RadioEventHub.add(eventListener)
+      val context = appContext.reactContext
+      val manager = context?.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+      connectivityManager = manager
+      if (manager != null) {
+        val callback = object : ConnectivityManager.NetworkCallback() {
+          override fun onAvailable(network: Network) = emitWifiStatus()
+          override fun onLost(network: Network) = emitWifiStatus()
+          override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) = emitWifiStatus()
+        }
+        wifiCallback = callback
+        try { manager.registerNetworkCallback(NetworkRequest.Builder().addTransportType(NetworkCapabilities.TRANSPORT_WIFI).build(), callback) } catch (_: Exception) { }
+        emitWifiStatus()
+      }
+    }
+    OnDestroy {
+      wifiCallback?.let { callback -> try { connectivityManager?.unregisterNetworkCallback(callback) } catch (_: Exception) { } }
+      wifiCallback = null
+      connectivityManager = null
+      RadioEventHub.remove(eventListener)
+    }
+
+    AsyncFunction("startLocalHotspot") { promise: Promise ->
+      val context = appContext.reactContext
+      if (context == null) {
+        promise.reject("E_CONTEXT", "Android context is unavailable", null)
+      } else {
+        LocalHotspotController.start(context) { snapshot, error ->
+          if (snapshot != null) promise.resolve(snapshot.asMap())
+          else promise.reject("E_HOTSPOT", error ?: "Yerel hotspot başlatılamadı", null)
+          emitWifiStatus()
+        }
+      }
+    }
+    Function("stopLocalHotspot") { LocalHotspotController.stop().asMap().also { emitWifiStatus() } }
+    Function("getWifiStatus") { wifiStatus() }
 
     AsyncFunction("startSession") { group: String, port: Int, channel: Int, secret: String, senderId: String, senderName: String, encryptionEnabled: Boolean ->
       val normalizedSenderId = senderId.trim()
@@ -53,6 +96,8 @@ class VoxRadioModule : Module() {
         PttForegroundService.EXTRA_ALTITUDE to altitudeM,
       ))
     }
+    Function("startLiveLocation") { sendServiceAction(PttForegroundService.ACTION_LIVE_LOCATION_START) }
+    Function("stopLiveLocation") { sendServiceAction(PttForegroundService.ACTION_LIVE_LOCATION_STOP) }
     Function("stopSession") { sendServiceAction(PttForegroundService.ACTION_STOP) }
     Function("getStatus") { mapOf(
       "state" to RadioRuntimeState.status,
@@ -60,6 +105,17 @@ class VoxRadioModule : Module() {
       "speakerName" to RadioRuntimeState.activeSpeakerName,
     ) }
   }
+
+  private fun wifiStatus(): Map<String, Any?> {
+    val manager = connectivityManager
+    val wifiConnected = try {
+      manager?.allNetworks?.any { network -> manager.getNetworkCapabilities(network)?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true } == true
+    } catch (_: SecurityException) { false }
+    val hotspot = LocalHotspotController.current()
+    return mapOf("wifiConnected" to wifiConnected, "hotspotActive" to hotspot.active, "localNetworkAvailable" to (wifiConnected || hotspot.active))
+  }
+
+  private fun emitWifiStatus() { RadioEventHub.emit("onWifiStatus", wifiStatus()) }
 
   private fun sendServiceAction(action: String, extras: Map<String, Any> = emptyMap()) {
     val context = appContext.reactContext ?: return

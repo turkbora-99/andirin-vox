@@ -4,6 +4,7 @@ import { useEffect, useRef, useState } from "react";
 import { Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
 
 import { AudioSpectrum, CountdownRing, FieldTopBar, StateBadge } from "@/components/vox/field-chrome";
+import { ActiveStations } from "@/components/vox/ActiveStations";
 import { Panel, Screen, Toast } from "@/components/vox/ui";
 import { Vox } from "@/constants/vox-theme";
 import { useRadio } from "@/lib/radio-context";
@@ -23,6 +24,7 @@ export default function RadioScreen() {
     lastSpeaker,
     txStartedAt,
     stations,
+    wifiStatus,
     audioTelemetry,
     connect,
     disconnect,
@@ -291,27 +293,7 @@ export default function RadioScreen() {
           </View>
         </Panel>
 
-        <Panel style={styles.stationsPanel}>
-          <View style={styles.panelHeadingRow}>
-            <View>
-              <Text style={styles.sectionTitle}>İstasyonlar</Text>
-              <Text style={styles.panelCaption}>{stations.length ? `${stations.length} eş istasyon bulundu` : serviceStarting ? "Radyo servisi başlatılıyor" : connected && connectionMode === "native" ? "Yerel oturum açık · eş aranıyor" : connected ? "Önizleme · LAN eşleri yok" : "Henüz eş istasyon yok"}</Text>
-            </View>
-            <Ionicons name="wifi-outline" size={18} color={connected ? Vox.green : Vox.dim} />
-          </View>
-          {stations.length === 0 ? (
-            <View style={styles.emptyStations}>
-              <Text style={styles.emptyText}>{serviceStarting ? "Yerel UDP soketi açılıyor; hazır durumunu bekleyin." : connected && connectionMode === "native" ? "5–10 sn içinde görünmezse Ayarlar'daki LAN tanısını izleyin." : connectionMode === "demo" ? "Önizleme gerçek Wi‑Fi keşfi yapmaz." : "Eş telemetrisi yerel oturum açılınca görünür."}</Text>
-            </View>
-          ) : stations.map((station) => (
-            <View key={station.senderId} style={styles.stationRow}>
-              <View style={styles.stationDot} />
-              <Text style={styles.stationId} numberOfLines={1}>{station.senderId}</Text>
-              <Text style={styles.stationMetric}>{station.rttMs == null || !Number.isFinite(station.rttMs) ? "—" : `${Math.round(station.rttMs)} ms`}</Text>
-              <Text style={styles.stationSeen}>{formatLastSeen(station.lastSeenMs, now)}</Text>
-            </View>
-          ))}
-        </Panel>
+        <ActiveStations stations={stations} connected={connected} localReady={localReady} connectionMode={connectionMode} wifiStatus={wifiStatus} />
 
         <Panel style={styles.connectionPanel}>
           <View style={styles.connectionCopy}>
@@ -342,15 +324,6 @@ function AudioFlag({ label, value }: { label: string; value: boolean | null }) {
       <Text style={[styles.metricValue, value === true && styles.metricOn, value === false && styles.metricOff]}>{value == null ? "—" : value ? "AÇIK" : "KAPALI"}</Text>
     </View>
   );
-}
-
-function formatLastSeen(timestamp: number, now: number) {
-  if (!Number.isFinite(timestamp) || timestamp <= 0) return "—";
-  const seconds = Math.floor(Math.max(0, now - timestamp) / 1_000);
-  if (seconds < 2) return "şimdi";
-  if (seconds < 60) return `${seconds} sn önce`;
-  const minutes = Math.floor(seconds / 60);
-  return `${minutes} dk önce`;
 }
 
 const styles = StyleSheet.create({
@@ -401,14 +374,6 @@ const styles = StyleSheet.create({
   metricValue: { color: Vox.muted, fontSize: 10, fontWeight: "900" },
   metricOn: { color: Vox.green },
   metricOff: { color: Vox.muted },
-  stationsPanel: { padding: 14, gap: 10 },
-  emptyStations: { minHeight: 38, justifyContent: "center", borderTopWidth: 1, borderTopColor: Vox.border },
-  emptyText: { color: Vox.dim, fontSize: 11 },
-  stationRow: { minHeight: 38, flexDirection: "row", alignItems: "center", gap: 8, borderTopWidth: 1, borderTopColor: Vox.border },
-  stationDot: { width: 7, height: 7, borderRadius: 5, backgroundColor: Vox.green },
-  stationId: { color: Vox.text, fontSize: 11, fontWeight: "800", flex: 1 },
-  stationMetric: { color: Vox.cyan, fontSize: 10, fontWeight: "900", minWidth: 42, textAlign: "right", fontVariant: ["tabular-nums"] },
-  stationSeen: { color: Vox.muted, fontSize: 9, minWidth: 58, textAlign: "right" },
   connectionPanel: { flexDirection: "row", alignItems: "center", gap: 10, padding: 13 },
   connectionCopy: { flex: 1, minWidth: 0 },
   connectionButton: { minWidth: 78, minHeight: 44, borderRadius: 12, backgroundColor: Vox.cyan, alignItems: "center", justifyContent: "center", flexDirection: "row", gap: 6 },

@@ -4,6 +4,7 @@ import { useCallback, useMemo, useState } from "react";
 import { KeyboardAvoidingView, Platform, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from "react-native";
 
 import { FieldTopBar } from "@/components/vox/field-chrome";
+import { ActiveStations } from "@/components/vox/ActiveStations";
 import { Eyebrow, Screen, Toast } from "@/components/vox/ui";
 import { Vox } from "@/constants/vox-theme";
 import { formatCoordinates, useRadio } from "@/lib/radio-context";
@@ -17,7 +18,7 @@ function timeLabel(timestampMs: number) {
 
 export default function MessagesScreen() {
   const [draft, setDraft] = useState("");
-  const { messages, connected, connectionMode, settings, pttState, sendText, openLocation, copyLocation, toast, dismissToast, showToast, markMessagesRead } = useRadio();
+  const { messages, connected, connectionMode, settings, pttState, stations, wifiStatus, localReady, sendText, openLocation, copyLocation, toast, dismissToast, showToast, markMessagesRead } = useRadio();
   const orderedMessages = useMemo(() => [...messages].reverse(), [messages]);
 
   useFocusEffect(useCallback(() => {
@@ -75,6 +76,8 @@ export default function MessagesScreen() {
           <Text style={styles.demoText}>DEMO · Mesajlar yalnızca bu önizlemede kalır.</Text>
         </View>
       ) : null}
+
+      <ActiveStations stations={stations} connected={connected} localReady={localReady} connectionMode={connectionMode} wifiStatus={wifiStatus} compact />
 
       <View style={styles.templateSection}>
         <View style={styles.templateHeader}>

@@ -1,6 +1,6 @@
 import { Platform } from "react-native";
 
-import type { VoxRadioEvents } from "@/modules/vox-radio/src/VoxRadio.types";
+import type { LocalHotspot, VoxRadioEvents, WifiStatus } from "@/modules/vox-radio/src/VoxRadio.types";
 
 type NativeRadioBridge = {
   startSession: (group: string, port: number, channel: number, secret: string, senderId: string, senderName: string, encryptionEnabled: boolean) => Promise<boolean>;
@@ -8,8 +8,13 @@ type NativeRadioBridge = {
   releaseToTalk: () => void;
   sendText: (text: string) => void;
   sendLocation: (latitude: number, longitude: number, accuracyM: number, altitudeM: number) => void;
+  startLiveLocation: () => void;
+  stopLiveLocation: () => void;
   stopSession: () => void;
   getStatus: () => { state: string; speakerId: string | null; speakerName: string | null };
+  startLocalHotspot: () => Promise<LocalHotspot>;
+  stopLocalHotspot: () => LocalHotspot;
+  getWifiStatus: () => WifiStatus;
   addListener: <K extends keyof VoxRadioEvents>(eventName: K, listener: (event: VoxRadioEvents[K] extends (payload: infer T) => void ? T : never) => void) => { remove: () => void };
 };
 
