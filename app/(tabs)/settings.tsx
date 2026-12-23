@@ -3,11 +3,11 @@ import * as Clipboard from "expo-clipboard";
 import { useMemo, useState } from "react";
 import { KeyboardAvoidingView, Linking, Platform, Pressable, ScrollView, StyleSheet, Switch, Text, TextInput, View } from "react-native";
 import QRCode from "react-native-qrcode-svg";
-import { utf8ToBytes } from "@noble/hashes/utils";
 
 import { Eyebrow, Panel, PrimaryButton, Screen, ScreenTitle, Toast } from "@/components/vox/ui";
 import { FieldTopBar, InfoModal } from "@/components/vox/field-chrome";
 import { Vox } from "@/constants/vox-theme";
+import { generateCommonKey, getCommonKeyByteLength, MIN_COMMON_KEY_BYTES } from "@/lib/radio-key";
 import { isValidMulticastAddress, useRadio } from "@/lib/radio-context";
 
 const CONFIG_FORMAT = "andirinvox-channel-config";
@@ -53,7 +53,7 @@ export default function SettingsScreen() {
 }
 
 function SettingsForm({ radio }: { radio: ReturnType<typeof useRadio> }) {
-  const { settings, channelSecret, saveSettings, connected, nativeAvailable, connectionMode, connect, disconnect, toast, dismissToast, showToast, stations, pttState } = radio;
+  const { settings, channelSecret, saveSettings, connected, localReady, nativeAvailable, connectionMode, connect, disconnect, toast, dismissToast, showToast, stations, pttState } = radio;
   const [alias, setAlias] = useState(settings.alias);
   const [stationId, setStationId] = useState(settings.stationId);
   const [group, setGroup] = useState(settings.group);
@@ -68,6 +68,15 @@ function SettingsForm({ radio }: { radio: ReturnType<typeof useRadio> }) {
   const [infoOpen, setInfoOpen] = useState(false);
 
   const locked = connected;
+  const secretByteLength = getCommonKeyByteLength(secret);
+  const secretIsSaved = secretByteLength > 0 && secret.trim() === channelSecret;
+  const secretStatus = secretByteLength === 0
+    ? "Eksik: bu anahtar olmadan oturum başlatılamaz."
+    : secretByteLength < MIN_COMMON_KEY_BYTES
+      ? `Yetersiz: ${secretByteLength}/${MIN_COMMON_KEY_BYTES} UTF-8 bayt.`
+      : secretIsSaved
+        ? `Hazır: ${secretByteLength} bayt bu telefona kaydedilmiş.`
+        : `${secretByteLength} bayt yeterli; bu telefona kaydetmeniz gerekiyor.`;
   const groupValid = isValidMulticastAddress(group);
   const portNumber = Number(port);
   const shareCode = useMemo(() => JSON.stringify({
@@ -95,6 +104,17 @@ function SettingsForm({ radio }: { radio: ReturnType<typeof useRadio> }) {
     } catch { showToast("Kod panoya kopyalanamadı."); }
   };
 
+  const handleGenerateCommonKey = async () => {
+    if (connected) { showToast("Önce oturumu kapatın."); return; }
+    try {
+      setSecret(await generateCommonKey());
+      setShowSecret(false);
+      showToast("Güvenli 32 baytlık anahtar üretildi. Bu telefona kaydedin, sonra yapılandırmayı güvenli yoldan eşe aktarın.");
+    } catch {
+      showToast("Güvenli anahtar üretilemedi; cihaz kriptografik rastgele sayı sağlamadı.");
+    }
+  };
+
   const handleImport = () => {
     if (connected) { showToast("Önce oturumu kapatın."); return; }
     try {
@@ -105,7 +125,7 @@ function SettingsForm({ radio }: { radio: ReturnType<typeof useRadio> }) {
       if (typeof value.group !== "string" || !isValidMulticastAddress(value.group)) throw new Error("Multicast grubu geçersiz.");
       if (typeof value.port !== "number" || !Number.isInteger(value.port) || value.port < 1024 || value.port > 65535) throw new Error("Port 1024–65535 olmalı.");
       if (typeof value.channel !== "number" || ![1, 2, 3, 4, 5, 6, 7, 8].includes(value.channel)) throw new Error("Kanal 1–8 olmalı.");
-      if (typeof value.secret !== "string" || (value.secret.trim().length > 0 && utf8ToBytes(value.secret.trim()).length < 32)) throw new Error("Anahtar boş veya en az 32 UTF-8 bayt olmalı.");
+      if (typeof value.secret !== "string" || (value.secret.trim().length > 0 && getCommonKeyByteLength(value.secret) < MIN_COMMON_KEY_BYTES)) throw new Error(`Anahtar boş veya en az ${MIN_COMMON_KEY_BYTES} UTF-8 bayt olmalı.`);
       if (typeof value.encryptionEnabled !== "boolean") throw new Error("Şifreleme seçeneği eksik veya geçersiz.");
 
       setGroup(value.group);
@@ -143,7 +163,7 @@ function SettingsForm({ radio }: { radio: ReturnType<typeof useRadio> }) {
     <Screen>
       <KeyboardAvoidingView style={{ flex: 1 }} behavior={Platform.OS === "ios" ? "padding" : undefined}>
         <ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={styles.scrollContent} keyboardShouldPersistTaps="handled">
-          <FieldTopBar callSign={stationId} channel={channel} connected={connected} mode={connectionMode} state={pttState} infoTitle="Ağ bilgisi" infoItems={["Multicast ve AP isolation durumu cihazdan doğrulanmıyor.", "Eş telemetrisi yalnızca yerel oturumda alınan istasyonlardan sayılır.", "Görülen aktif eş sayısı eksik olabilir."]} />
+          <FieldTopBar callSign={stationId} channel={channel} connected={connectionMode === "native" ? connected && localReady : connected} mode={connectionMode} state={pttState} infoTitle="Ağ bilgisi" infoItems={["Oturum açık olması yalnızca bu telefondaki yerel servisi gösterir; eş keşfi ayrı durumdur.", "Multicast ve AP isolation durumu cihazdan doğrulanmıyor.", "Eş sayısı eksik olabilir; hotspot veya yönlendirici multicast'i engelleyebilir."]} />
           <ScreenTitle title="Ayarlar" subtitle="İstasyon · LAN · güvenlik" icon="options-outline" />
 
           <View style={styles.runtimeBanner}>
@@ -166,7 +186,7 @@ function SettingsForm({ radio }: { radio: ReturnType<typeof useRadio> }) {
             <View style={styles.panelHeader}><View><Eyebrow>AĞ</Eyebrow><Text style={styles.panelTitle}>LAN / UDP multicast</Text></View><Ionicons name="git-network-outline" size={22} color={Vox.cyan} /></View>
             <View style={styles.networkGuide}>
               <Text style={styles.networkGuideTitle}>Wi‑Fi veya telefon erişim noktası</Text>
-              <Text style={styles.helper}>İki telefonu aynı Wi‑Fi ağına bağlayın ya da bir telefonda erişim noktası açıp diğerini bağlayın. Erişim noktasında cihaz yalıtımı açıksa yerel ses/veri ulaşmayabilir.</Text>
+              <Text style={styles.helper}>İki telefonu aynı yerel Wi‑Fi ağına bağlayın ya da bir telefonda erişim noktası açıp diğerini bağlayın. Uygulama UDP multicast kullanır; misafir ağı, istemci yalıtımı veya bazı hotspot cihazları eşler arası trafiği engelleyebilir.</Text>
               <View style={styles.networkActionRow}>
                 <Pressable accessibilityRole="button" accessibilityLabel="Telefonun Wi-Fi ayarlarını aç" onPress={() => void openNetworkSettings("wifi")} style={styles.networkAction}>
                   <Ionicons name="wifi-outline" size={16} color={Vox.cyan} />
@@ -188,25 +208,29 @@ function SettingsForm({ radio }: { radio: ReturnType<typeof useRadio> }) {
             <View style={styles.diagnosticBox}>
               <DiagnosticRow label="Multicast" value="Doğrulanmadı" />
               <DiagnosticRow label="AP isolation" value="Doğrulanmadı" />
-              <DiagnosticRow label="Görülen eş" value={connectionMode === "native" && connected && stations.length > 0 ? `${stations.length} · eksik olabilir` : "Telemetri yok"} />
-              <Text style={styles.helper}>Eş sayısı eksik olabilir; ağ/AP durumu cihazda doğrulanmıyor.</Text>
+              <DiagnosticRow label="Görülen eş" value={connectionMode === "native" && connected ? localReady ? stations.length > 0 ? `${stations.length} · bulundu` : "Eş aranıyor" : "Servis başlatılıyor" : nativeAvailable ? "Oturum kapalı" : "Özel Android build gerekli"} />
+              <Text style={styles.helper}>Eş görünmüyorsa iki telefondaki anahtar, grup, port, kanal ve AES kipini karşılaştırın. Multicast/AP yalıtımı otomatik doğrulanamaz.</Text>
             </View>
           </Panel>
 
           <Panel style={styles.panel}>
             <View style={styles.panelHeader}><View><Eyebrow>GÜVENLİK</Eyebrow><Text style={styles.panelTitle}>Kanal anahtarı</Text></View><Ionicons name="shield-checkmark-outline" size={22} color={Vox.lime} /></View>
-            <Field label="ORTAK ANAHTAR · EN AZ 32 UTF-8 BAYT" value={secret} onChangeText={setSecret} placeholder="İzinli istasyonlarda aynı olmalı" secureTextEntry={!showSecret} editable={!locked} right={<Pressable accessibilityRole="button" accessibilityLabel={showSecret ? "Anahtarı gizle" : "Anahtarı göster"} onPress={() => setShowSecret((shown) => !shown)} style={styles.eyeButton}><Ionicons name={showSecret ? "eye-off-outline" : "eye-outline"} size={18} color={Vox.muted} /></Pressable>} />
+            <Field label="ORTAK HMAC ANAHTARI · EN AZ 32 BAYT" value={secret} onChangeText={setSecret} placeholder="İki telefonda harf harfine aynı olmalı" secureTextEntry={!showSecret} editable={!locked} right={<Pressable accessibilityRole="button" accessibilityLabel={showSecret ? "Anahtarı gizle" : "Anahtarı göster"} onPress={() => setShowSecret((shown) => !shown)} style={styles.eyeButton}><Ionicons name={showSecret ? "eye-off-outline" : "eye-outline"} size={18} color={Vox.muted} /></Pressable>} />
+            <Text style={[styles.keyStatus, secretByteLength >= MIN_COMMON_KEY_BYTES && (secretIsSaved ? styles.keyStatusReady : styles.keyStatusWarning)]}>{secretStatus}</Text>
+            <CompactButton label="Güvenli 32 baytlık anahtar üret" icon="key-outline" onPress={handleGenerateCommonKey} disabled={locked} />
+            <Text style={styles.helper}>Üretilen 64 hex karakter, 32 rastgele baytın metin gösterimidir (256 bit). İki telefona da aynı metni aktarın.</Text>
             <View style={styles.switchRow}>
               <View style={{ flex: 1 }}><Text style={styles.switchTitle}>AES-GCM şifreleme</Text><Text style={styles.switchSub}>{encryptionEnabled ? "Açık · tüm eşlerde gerekli" : "Kapalı · isteğe bağlı"}</Text></View>
               <Switch value={encryptionEnabled} onValueChange={setEncryptionEnabled} disabled={locked} trackColor={{ false: Vox.border, true: `${Vox.cyan}88` }} thumbColor={encryptionEnabled ? Vox.cyan : Vox.muted} />
               <Pressable accessibilityRole="button" accessibilityLabel="Şifreleme hakkında bilgi" onPress={() => setInfoOpen(true)} style={styles.infoButton}><Ionicons name="information-circle-outline" size={20} color={Vox.muted} /></Pressable>
             </View>
-            <Text style={styles.helper}>Anahtar SecureStore’a kaydedilir; Web önizlemesinde bellekte kalır.</Text>
+            <Text style={styles.helper}>32 ASCII karakter en az 32 bayttır. HMAC paket kaynağını/bütünlüğünü doğrular; içeriği şifrelemez. Gizlilik için tüm eşlerde AES-GCM yöntemini açın.</Text>
+            <Text style={styles.helper}>Anahtar bu Android telefonda güvenli depoda saklanır; diğer telefona ayrıca aktarılıp orada kaydedilmelidir.</Text>
           </Panel>
 
           <Panel style={styles.panel}>
             <View style={styles.panelHeader}><View><Eyebrow>PAYLAŞIM</Eyebrow><Text style={styles.panelTitle}>Kanal yapılandırması</Text></View><Ionicons name="qr-code-outline" size={22} color={Vox.cyan} /></View>
-            <Text style={styles.helper}>Kod grup, port, kanal, gizli anahtar ve şifreleme kipini içerir.</Text>
+            <Text style={styles.helper}>Bir telefonda ayarları kaydedin, kodu özel/güvenli yoldan paylaşın; diğer telefonda yapıştırıp yükleyin ve orada da kaydedin. Kod grup, port, kanal, gizli anahtar ve şifreleme kipini içerir.</Text>
             <View style={styles.actionRow}>
               <CompactButton label="QR göster" icon="qr-code-outline" onPress={() => setShowQR((shown) => !shown)} />
               <CompactButton label="Kodu kopyala" icon="copy-outline" onPress={() => void handleCopy()} />
@@ -216,7 +240,7 @@ function SettingsForm({ radio }: { radio: ReturnType<typeof useRadio> }) {
             <Text style={styles.fieldLabel}>KODU YAPIŞTIRARAK İÇE AKTAR</Text>
             <TextInput value={importText} onChangeText={setImportText} editable={!locked} multiline placeholder="JSON kodunu buraya yapıştırın" placeholderTextColor={Vox.dim} autoCapitalize="none" autoCorrect={false} style={[styles.importInput, locked && styles.disabled]} />
             <CompactButton label="Doğrula ve yükle" icon="download-outline" onPress={handleImport} disabled={locked || !importText.trim()} />
-            <Text style={styles.helper}>Yükleme yalnızca formu doldurur. Bağlantı başlamaz; kaydetmeniz gerekir.</Text>
+            <Text style={styles.helper}>İçe aktarma yalnızca formu doldurur; ikinci telefonda ayrıca kaydedin. İki telefonda aynı Wi‑Fi/hotspot, grup, port, kanal, anahtar ve AES-GCM kipi olmalıdır.</Text>
           </Panel>
 
           <PrimaryButton title={saving ? "KAYDEDİLİYOR…" : "AYARLARI GÜVENLİ KAYDET"} onPress={() => void handleSave()} icon="save-outline" loading={saving} disabled={locked} />
@@ -263,6 +287,9 @@ const styles = StyleSheet.create({
   input: { flex: 1, minHeight: 42, color: Vox.text, paddingHorizontal: 11, fontSize: 13, fontVariant: ["tabular-nums"] },
   eyeButton: { minWidth: 40, height: 42, alignItems: "center", justifyContent: "center" },
   helper: { color: Vox.dim, fontSize: 9, lineHeight: 13 },
+  keyStatus: { color: Vox.coral, fontSize: 10, lineHeight: 14, fontWeight: "800" },
+  keyStatusReady: { color: Vox.green },
+  keyStatusWarning: { color: Vox.amber },
   validation: { color: Vox.coral, fontSize: 10, fontWeight: "700" },
   channels: { flexDirection: "row", gap: 6, flexWrap: "wrap" },
   channelChip: { width: 38, height: 36, borderRadius: 10, borderColor: Vox.border, borderWidth: 1, backgroundColor: Vox.background, alignItems: "center", justifyContent: "center" },

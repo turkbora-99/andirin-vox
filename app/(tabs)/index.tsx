@@ -16,6 +16,7 @@ export default function RadioScreen() {
     settings,
     connected,
     connectionMode,
+    localReady,
     nativeAvailable,
     pttState,
     currentSpeaker,
@@ -41,6 +42,7 @@ export default function RadioScreen() {
   const isReceiving = pttState === "RECEIVING";
   const isChannelBusy = pttState === "CHANNEL_BUSY";
   const isBusy = isReceiving || isChannelBusy;
+  const serviceStarting = connected && connectionMode === "native" && !localReady;
   const timerStartedAt = localTxStartedAt ?? (isTransmitting ? txStartedAt : null);
   const elapsedMs = timerStartedAt == null ? 0 : Math.max(0, now - timerStartedAt);
   const remainingSeconds = Math.max(0, Math.ceil((MAX_TALK_MS - elapsedMs) / 1000));
@@ -48,6 +50,8 @@ export default function RadioScreen() {
 
   const stateLabel = !connected
     ? "OTURUM KAPALI"
+    : serviceStarting
+      ? "SERVİS BAŞLIYOR"
     : isTransmitting
       ? "YAYINDA"
       : isReceiving
@@ -57,6 +61,8 @@ export default function RadioScreen() {
           : "KANAL HAZIR";
   const stateTone = !connected
     ? "muted"
+    : serviceStarting
+      ? "busy"
     : isTransmitting
       ? "tx"
       : isReceiving
@@ -66,6 +72,8 @@ export default function RadioScreen() {
           : "ready";
   const accent = !connected
     ? Vox.muted
+    : serviceStarting
+      ? Vox.amber
     : isTransmitting
       ? Vox.coral
       : isReceiving
@@ -73,7 +81,7 @@ export default function RadioScreen() {
         : isChannelBusy
           ? Vox.amber
           : Vox.lime;
-  const pttDisabled = !connected || isBusy || (talkLocked && isTransmitting);
+  const pttDisabled = !connected || serviceStarting || isBusy || (talkLocked && isTransmitting);
 
   useEffect(() => {
     const clock = setInterval(() => setNow(Date.now()), 1_000);
@@ -159,7 +167,7 @@ export default function RadioScreen() {
         <FieldTopBar
           callSign={settings.stationId}
           channel={settings.channel}
-          connected={connected}
+          connected={connectionMode === "native" ? connected && localReady : connected}
           mode={mode}
           state={pttState}
           infoTitle="Telsiz bilgisi"
@@ -184,7 +192,7 @@ export default function RadioScreen() {
             <StateBadge
               label={stateLabel}
               tone={stateTone}
-              icon={isTransmitting ? "radio" : isReceiving ? "volume-high" : isChannelBusy ? "alert-circle" : undefined}
+              icon={isTransmitting ? "radio" : isReceiving ? "volume-high" : isChannelBusy ? "alert-circle" : serviceStarting ? "wifi-outline" : undefined}
             />
           </View>
 
@@ -192,8 +200,8 @@ export default function RadioScreen() {
             <AudioSpectrum dbfs={audioTelemetry?.dbfs ?? null} active={isTransmitting || isReceiving} size={212} />
             <Pressable
               accessibilityRole="button"
-              accessibilityLabel={talkLocked && isTransmitting ? "Konuşma kilitli; kilit düğmesiyle yayını bırakın" : "Basılı tutarak konuş"}
-              accessibilityHint="Basılı tuttuğunuz sürece yayın yapar. Konuşma kilidi açıksa yayın, bırakınca sürer; kilit düğmesiyle durdurun."
+              accessibilityLabel={serviceStarting ? "Yerel radyo servisi başlatılıyor" : talkLocked && isTransmitting ? "Konuşma kilitli; kilit düğmesiyle yayını bırakın" : "Basılı tutarak konuş"}
+              accessibilityHint={serviceStarting ? "Yerel UDP bağlantısı hazır olunca PTT kullanılabilir." : "Basılı tuttuğunuz sürece yayın yapar. Konuşma kilidi açıksa yayın, bırakınca sürer; kilit düğmesiyle durdurun."}
               accessibilityState={{ disabled: pttDisabled, selected: isTransmitting }}
               disabled={pttDisabled}
               onPressIn={pressIn}
@@ -206,15 +214,15 @@ export default function RadioScreen() {
               ]}
             >
               <Ionicons
-                name={isTransmitting ? "radio" : isReceiving ? "volume-high-outline" : isChannelBusy ? "pause-circle-outline" : "mic-outline"}
+                name={isTransmitting ? "radio" : isReceiving ? "volume-high-outline" : isChannelBusy ? "pause-circle-outline" : serviceStarting ? "wifi-outline" : "mic-outline"}
                 size={34}
                 color={isTransmitting ? Vox.background : accent}
               />
               <Text style={[styles.pttTitle, { color: isTransmitting ? Vox.background : accent }]}>
-                {isTransmitting ? (talkLocked ? "KİLİTLİ" : "YAYINDA") : isReceiving ? "DİNLENİYOR" : isChannelBusy ? "MEŞGUL" : connected ? "BASILI TUT" : "BAĞLAN"}
+                {isTransmitting ? (talkLocked ? "KİLİTLİ" : "YAYINDA") : isReceiving ? "DİNLENİYOR" : isChannelBusy ? "MEŞGUL" : serviceStarting ? "HAZIRLANIYOR" : connected ? "BASILI TUT" : "BAĞLAN"}
               </Text>
               <Text style={[styles.pttSub, isTransmitting && styles.pttSubActive]}>
-                {isTransmitting ? (talkLocked ? "KİLİT DÜĞMESİYLE BIRAK" : "BIRAKINCA DURUR") : isBusy ? (currentSpeaker ? `${currentSpeaker} konuşuyor` : "KANAL KULLANILIYOR") : connected ? "BAS-KONUŞ" : "ÖNCE OTURUMU AÇ"}
+                {isTransmitting ? (talkLocked ? "KİLİT DÜĞMESİYLE BIRAK" : "BIRAKINCA DURUR") : isBusy ? (currentSpeaker ? `${currentSpeaker} konuşuyor` : "KANAL KULLANILIYOR") : serviceStarting ? "AĞA KATILMASI BEKLENİYOR" : connected ? "BAS-KONUŞ" : "ÖNCE OTURUMU AÇ"}
               </Text>
             </Pressable>
           </View>
@@ -287,13 +295,13 @@ export default function RadioScreen() {
           <View style={styles.panelHeadingRow}>
             <View>
               <Text style={styles.sectionTitle}>İstasyonlar</Text>
-              <Text style={styles.panelCaption}>{stations.length ? `${stations.length} eş istasyon` : "Henüz eş istasyon yok"}</Text>
+              <Text style={styles.panelCaption}>{stations.length ? `${stations.length} eş istasyon bulundu` : serviceStarting ? "Radyo servisi başlatılıyor" : connected && connectionMode === "native" ? "Yerel oturum açık · eş aranıyor" : connected ? "Önizleme · LAN eşleri yok" : "Henüz eş istasyon yok"}</Text>
             </View>
             <Ionicons name="wifi-outline" size={18} color={connected ? Vox.green : Vox.dim} />
           </View>
           {stations.length === 0 ? (
             <View style={styles.emptyStations}>
-              <Text style={styles.emptyText}>Bağlanan istasyonlar burada görünür.</Text>
+              <Text style={styles.emptyText}>{serviceStarting ? "Yerel UDP soketi açılıyor; hazır durumunu bekleyin." : connected && connectionMode === "native" ? "5–10 sn içinde görünmezse Ayarlar'daki LAN tanısını izleyin." : connectionMode === "demo" ? "Önizleme gerçek Wi‑Fi keşfi yapmaz." : "Eş telemetrisi yerel oturum açılınca görünür."}</Text>
             </View>
           ) : stations.map((station) => (
             <View key={station.senderId} style={styles.stationRow}>
@@ -307,8 +315,8 @@ export default function RadioScreen() {
 
         <Panel style={styles.connectionPanel}>
           <View style={styles.connectionCopy}>
-            <Text style={styles.sectionTitle}>{connected ? "Oturum açık" : "Oturum kapalı"}</Text>
-            <Text style={styles.panelCaption}>{connected ? `${settings.group}:${settings.port} · ${connectionMode === "native" ? "yerel LAN" : "önizleme"}` : "Kanalı dinlemek için oturum açın."}</Text>
+            <Text style={styles.sectionTitle}>{connected ? connectionMode === "native" ? serviceStarting ? "Servis başlatılıyor" : stations.length > 0 ? `${stations.length} eş bulundu` : "Yerel oturum açık · eş aranıyor" : "Demo açık · LAN yok" : "Oturum kapalı"}</Text>
+            <Text style={styles.panelCaption}>{connected ? `${settings.group}:${settings.port} · ${connectionMode === "native" ? "yerel multicast" : "önizleme"}` : "Yerel kanala katılmak için oturum açın."}</Text>
           </View>
           <Pressable accessibilityRole="button" accessibilityLabel={connected ? "Radyo oturumunu kapat" : "Radyo oturumunu aç"} onPress={toggleConnection} style={[styles.connectionButton, connected && styles.disconnectButton]}>
             <Ionicons name={connected ? "power" : "flash-outline"} size={17} color={connected ? Vox.coral : Vox.background} />

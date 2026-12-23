@@ -34,7 +34,10 @@ Dört sekme `Telsiz`, `Arazi`, `Mesajlar` ve `Ayarlar` olarak kalır. Koyu saha 
 - Ayarlar, iki telefonu aynı Wi‑Fi veya telefon erişim noktasına bağlamak için kısa yönerge ve Android Wi‑Fi/Hotspot sistem ayarlarına kısayol sunar. Üretici yazılımı doğrudan Hotspot ekranını açmazsa genel Android Ayarları'na düşer.
 - Erişim noktasındaki istemci/AP yalıtımı yerel paketleri engelleyebilir. Uygulama bunu otomatik açmaz ve ağda konuşmayı garanti etmez.
 - İstasyon adı/ID, multicast grubu, UDP portu, kanal ve ortak anahtar ayarlanır. UI kanal aralığı 1–8; wire protokol 1–15'tir. ID 1–32 UTF‑8 bayt, anahtar en az 32 UTF‑8 bayt olmalıdır.
+- Kanal anahtarı alanı UTF‑8 bayt sayısını ve bu telefonda kaydedilip kaydedilmediğini açıkça gösterir. Kullanıcı isterse OS kriptografik rastgele kaynağıyla 32 baytlık anahtar üretir; sabit varsayılan veya `Math.random` kullanılmaz.
 - Kanal anahtarı Android'de SecureStore/Keystore desteğiyle saklanır. Web önizlemesi anahtarı yalnız bellekte tutar.
+- İlk telefonda kaydedilen grup/port/kanal/anahtar/şifreleme yapılandırması kopyalama veya QR ile aktarılır; alıcı telefonda içe aktarma sonrasında ayrıca kaydetmek gerekir. Kod/QR gizli anahtarı açık içerdiğinden yalnızca güvenilir yoldan paylaşılır.
+- UI, yerel Android servisinin/multicast soketinin hazır olmasını eş istasyon bulunmasından ayrı gösterir. Eş sayısı yalnızca doğrulanmış HEARTBEAT telemetrisine dayanır; görünmeyen eş için ayar eşleşmesi ve multicast/AP engeli kısa biçimde açıklanır.
 - İsteğe bağlı AES-GCM bütün istasyonlarda aynı kipte etkinleştirilmelidir. Kıp uyuşmazlığında paketler okunmaz.
 - QR/kopyalama kodu kanal, grup, port, anahtar ve şifreleme kipini içerir. Anahtar görüntüde ve JSON'da açıkça görünür; kod yalnız güvenilir kişilerle paylaşılır.
 - Multicast/AP isolation için otomatik doğrulama yapılmaz. Aktif eş sayısı yalnız gerçek native telemetri verisinden gösterilir ve eksik olabilir.

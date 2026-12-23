@@ -13,7 +13,7 @@ Renk, tipografi, aralık, geometri ve durum tokenlarının kanonik kaynağı [`d
 1. `app/(tabs)/*` dört ekranı ve tab rozetini içerir.
 2. `components/vox/field-chrome.tsx` tek satır HUD, bilgi modalı, durum rozeti, ses spektrumu ve sayaç halkasını sağlar.
 3. `components/vox/ui.tsx` ortak ekran, kart, düğme ve toast bileşenlerini sunar; ekranlar güvenli alan insetlerini kullanır.
-4. `lib/radio-context.tsx` ayarları, SecureStore anahtarını, bağlantı/PTT/mesaj/konum durumunu ve native ses/istasyon telemetrisini bir araya getirir.
+4. `lib/radio-context.tsx` ayarları, SecureStore anahtarını, bağlantı/PTT/mesaj/konum durumunu ve native ses/istasyon telemetrisini bir araya getirir; yerel servis hazır olmasını eş heartbeat'inden ayrı tutar. `lib/radio-key.ts` 32 UTF‑8 bayt eşiğini ve OS kriptografik rastgele kaynağından anahtar üretimini ortaklaştırır.
 5. `src/core-protocol` TypeScript paket kodlama/çözme, HMAC, AES-GCM, konum/metin yükleri ve tekrar penceresi araçlarını içerir.
 6. `src/ptt` demo ve testlerde kullanılan PTT durum makinesidir.
 7. `modules/vox-radio/src` Expo Modules sözleşmesidir. `modules/vox-radio/android` Kotlin protokolü, UDP taşıması, ses I/O ve foreground servisini içerir.
@@ -52,7 +52,7 @@ Anahtar bütün eşlerde ortaktır. İstasyon kimliği tek başına kriptografik
 
 Ses seviyesi AudioRecord'dan alınan PCM16 çerçevesinin RMS değeriyle dBFS olarak hesaplanır ve en fazla saniyede 10 kez `onAudioLevel` ile gönderilir. AEC/NS/AGC alanları Android efektlerinin gerçek etkin durumudur. İlk olay gelene kadar UI değeri ölçülmüyor gösterir.
 
-Her yerel istasyon iki saniyede bir HEARTBEAT yoklaması yollar. Uyumlu eş yanıtından RTT ölçülür. Bir istasyon son geçerli paketten sekiz saniye sonra listeden düşer. Eski v2 eşler ya da heartbeat yanıtlamayan istemciler için RTT garantisi yoktur. Multicast ve AP isolation durumu otomatik doğrulanmaz.
+Her yerel istasyon iki saniyede bir HEARTBEAT yoklaması yollar. Uyumlu eş yanıtından RTT ölçülür. Bir istasyon son geçerli paketten sekiz saniye sonra listeden düşer. Eski v2 eşler ya da heartbeat yanıtlamayan istemciler için RTT garantisi yoktur. Multicast ve AP isolation durumu otomatik doğrulanmaz. UI, yerel soket hazır durumunu eş sayısından ayırır; taşıma multicast-only'dir ve hotspot/guest AP filtrelemesi için unicast fallback sunmaz.
 
 ## Harita ve konum
 
