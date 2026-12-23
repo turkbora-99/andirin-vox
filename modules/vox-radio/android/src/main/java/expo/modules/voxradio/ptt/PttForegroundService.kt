@@ -1,4 +1,4 @@
-package expo.modules.voxradio
+package expo.modules.voxradio.ptt
 
 import android.app.Notification
 import android.app.NotificationChannel
@@ -23,6 +23,9 @@ import android.os.IBinder
 import android.os.PowerManager
 import android.os.SystemClock
 import androidx.core.app.NotificationCompat
+import expo.modules.voxradio.R
+import expo.modules.voxradio.RadioEventHub
+import expo.modules.voxradio.RadioRuntimeState
 import expo.modules.voxradio.audio.OpusCodec
 import expo.modules.voxradio.audio.PassThroughOpusCodec
 import expo.modules.voxradio.network.FrameJitterBuffer
@@ -31,8 +34,6 @@ import expo.modules.voxradio.protocol.FrameType
 import expo.modules.voxradio.protocol.PacketReplayGuard
 import expo.modules.voxradio.protocol.RadioPacket
 import expo.modules.voxradio.protocol.RadioProtocol
-import expo.modules.voxradio.ptt.PttPhase
-import expo.modules.voxradio.ptt.PttStateMachine
 import java.security.SecureRandom
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -770,7 +771,7 @@ class PttForegroundService : Service() {
       PendingIntent.getActivity(this, 0, it, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
     }
     return NotificationCompat.Builder(this, NOTIFICATION_CHANNEL)
-      .setSmallIcon(android.R.drawable.stat_sys_talk)
+      .setSmallIcon(R.drawable.ic_stat_andirinvox_radio)
       .setContentTitle("Andırın VOX")
       .setContentText(status)
       .setContentIntent(pending)
