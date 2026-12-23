@@ -29,7 +29,7 @@ const schemeFromBundleId = `manus${timestamp}`;
 const env = {
   // App branding - update these values directly (do not use env vars)
   appName: "Andırın VOX",
-  appSlug: "andirinvox",
+  appSlug: "andirin-vox-45b2fa9ffa5c019f",
   // Project-relative logo metadata; the native launcher icon is configured below.
   logoUrl: "./assets/images/icon.png",
   scheme: schemeFromBundleId,
