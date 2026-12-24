@@ -271,8 +271,8 @@ function SettingsForm({ radio }: { radio: ReturnType<typeof useRadio> }) {
             <Field label="UDP PORTU" value={port} onChangeText={(value) => setPort(value.replace(/[^0-9]/g, "").slice(0, 5))} placeholder="42190" keyboardType="numeric" editable={!locked} />
             </> : <View style={[styles.networkGuide, styles.transportUnavailable]}>
               <Ionicons name="information-circle-outline" size={17} color={Vox.amber} />
-              <Text style={styles.transportUnavailableTitle}>{webRtcAvailable ? "Native WebRTC backend bildirildi" : "WebRTC taşıması kullanılamıyor"}</Text>
-              <Text style={styles.helper}>{webRtcAvailable ? "Bağlantı yalnızca destekli native oturum başlatma API'siyle kurulur." : "Bu uygulama derlemesi native WebRTC backend taşımasının hazır olduğunu bildirmiyor. WAN/HYBRID oturumu başlatılmaz; demo veya sahte bağlantı kullanılmaz."}</Text>
+              <Text style={styles.transportUnavailableTitle}>{webRtcAvailable ? "WebRTC bileşeni APK içinde" : "WebRTC taşıması kullanılamıyor"}</Text>
+              <Text style={styles.helper}>{webRtcAvailable ? "Bu, yalnızca bileşenin pakette bulunduğunu gösterir. Cihazdaki native motor WAN oturumu başlatılırken açılır; bağlantı/cihaz uyumluluğu garantisi değildir." : "Bu uygulama derlemesinde WebRTC Java bileşeni bulunamadı. WAN oturumu başlatılmaz; demo veya sahte bağlantı kullanılmaz."}</Text>
             </View>}
             <View style={styles.fieldWrap}>
               <Text style={styles.fieldLabel}>KANAL</Text>

@@ -29,7 +29,8 @@ class VoxRadioModule : Module() {
       val context = appContext.reactContext
       val manager = context?.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
       connectivityManager = manager
-      webRtcAvailable = context?.let { WanWebRtcTransport.isSupported(it) } == true
+      // Do not initialize WebRTC/JNI while the app is opening; LAN must not depend on WebRTC startup.
+      webRtcAvailable = context?.let { WanWebRtcTransport.isApiPackaged(it) } == true
       if (manager != null) {
         val callback = object : ConnectivityManager.NetworkCallback() {
           override fun onAvailable(network: Network) = emitWifiStatus()

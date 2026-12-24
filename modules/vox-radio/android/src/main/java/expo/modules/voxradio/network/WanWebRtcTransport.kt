@@ -123,6 +123,8 @@ class WanWebRtcTransport(
         connectWebSocket()
       } catch (error: Exception) {
         fail(error.message ?: "WebRTC başlatılamadı")
+      } catch (error: LinkageError) {
+        fail(error.message ?: "WebRTC native kitaplığı başlatılamadı")
       }
     }
   }
@@ -583,9 +585,9 @@ class WanWebRtcTransport(
     private const val MAX_PENDING_ICE_CANDIDATES = 128
     private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
 
-    /** Probe the actual bundled WebRTC runtime instead of advertising a hard-coded capability. */
-    fun isSupported(context: Context): Boolean = try {
-      createFactory(context.applicationContext).dispose()
+    /** Check the packaged Java API without loading JNI; the factory starts only on explicit WAN use. */
+    fun isApiPackaged(context: Context): Boolean = try {
+      Class.forName("org.webrtc.PeerConnectionFactory", false, context.classLoader)
       true
     } catch (_: Throwable) {
       false

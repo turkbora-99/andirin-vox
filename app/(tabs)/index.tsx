@@ -183,7 +183,7 @@ export default function RadioScreen() {
           <View style={styles.notice}>
             <Ionicons name="information-circle-outline" size={16} color={Vox.amber} />
             <Text style={styles.noticeText}>
-              {requiresWebRtc(settings.networkMode) && !webRtcAvailable ? "WAN/HYBRID başlatılamaz · native WebRTC backend bildirilmiyor" : connectionMode === "demo" ? "Önizleme · gerçek ses / ağ yayını yok" : "Native radyo modülü kullanılamıyor"}
+              {requiresWebRtc(settings.networkMode) && !webRtcAvailable ? "WAN/HYBRID başlatılamaz · WebRTC bileşeni APK içinde bulunamadı" : connectionMode === "demo" ? "Önizleme · gerçek ses / ağ yayını yok" : "Native radyo modülü kullanılamıyor"}
             </Text>
           </View>
         )}
