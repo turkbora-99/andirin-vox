@@ -6,7 +6,7 @@ export type NetworkMode = (typeof NETWORK_MODES)[number];
 
 export type WebRtcTransportBridge = {
   getTransportCapabilities?: () => { webRtc?: unknown };
-  startWebRtcSession?: (...args: [string, number, number, string, string, string, boolean, NetworkMode, string]) => Promise<boolean>;
+  startWebRtcSession?: (...args: [string, number, number, string, string, string, boolean, string]) => Promise<boolean>;
 };
 
 export type SharedChannelConfig = {

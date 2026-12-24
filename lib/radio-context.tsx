@@ -317,9 +317,10 @@ export function RadioProvider({ children }: PropsWithChildren) {
       setPttState("IDLE");
       showToast("Yerel radyo servisi başlatılıyor…");
       const sessionArguments = [settings.group, settings.port, settings.channel, channelSecret, settings.stationId, settings.alias, settings.encryptionEnabled] as const;
+      const transportOptions = JSON.stringify({ networkMode: settings.networkMode, apiBaseUrl });
       const canAttemptWebRtc = settings.networkMode === "WAN" || (settings.networkMode === "HYBRID" && typeof native.startWebRtcSession === "function");
       const ok = canAttemptWebRtc
-        ? await native.startWebRtcSession!(...sessionArguments, settings.networkMode, apiBaseUrl)
+        ? await native.startWebRtcSession!(...sessionArguments, transportOptions)
         : await native.startSession(...sessionArguments);
       if (!ok) throw new Error("Native radio session declined");
       if (settings.networkMode === "HYBRID" && !canAttemptWebRtc) showToast("Bu native sürümde WAN taşıması yok; LAN multicast ile devam ediliyor.");

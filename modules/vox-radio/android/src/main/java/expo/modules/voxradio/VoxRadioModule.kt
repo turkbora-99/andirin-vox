@@ -12,6 +12,7 @@ import expo.modules.kotlin.Promise
 import expo.modules.kotlin.modules.Module
 import expo.modules.kotlin.modules.ModuleDefinition
 import expo.modules.voxradio.network.WanWebRtcTransport
+import org.json.JSONObject
 
 class VoxRadioModule : Module() {
   private val eventListener: (String, Map<String, Any?>) -> Unit = { name, payload -> sendEvent(name, payload) }
@@ -88,7 +89,10 @@ class VoxRadioModule : Module() {
     }
 
     Function("getTransportCapabilities") { mapOf("webRtc" to webRtcAvailable) }
-    AsyncFunction("startWebRtcSession") { group: String, port: Int, channel: Int, secret: String, senderId: String, senderName: String, encryptionEnabled: Boolean, networkMode: String, apiBaseUrl: String ->
+    AsyncFunction("startWebRtcSession") { group: String, port: Int, channel: Int, secret: String, senderId: String, senderName: String, encryptionEnabled: Boolean, transportOptionsJson: String ->
+      val transportOptions = JSONObject(transportOptionsJson)
+      val networkMode = transportOptions.optString("networkMode", "")
+      val apiBaseUrl = transportOptions.optString("apiBaseUrl", "")
       require(networkMode == "WAN" || networkMode == "HYBRID") { "WebRTC session requires WAN or HYBRID network mode" }
       if (networkMode == "WAN") require(webRtcAvailable) { "WAN WebRTC runtime could not be initialized on this device" }
       require(encryptionEnabled) { "AES-GCM encryption is mandatory for WAN and HYBRID" }
