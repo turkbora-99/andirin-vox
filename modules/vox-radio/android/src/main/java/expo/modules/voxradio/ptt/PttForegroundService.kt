@@ -34,6 +34,7 @@ import expo.modules.voxradio.audio.PassThroughOpusCodec
 import expo.modules.voxradio.audio.WanOpusCodec
 import expo.modules.voxradio.network.EncodedPacketJitterBuffer
 import expo.modules.voxradio.network.FrameJitterBuffer
+import expo.modules.voxradio.network.HybridAudioPayload
 import expo.modules.voxradio.network.RadioTransport
 import expo.modules.voxradio.network.UdpRadioTransport
 import expo.modules.voxradio.network.WanWebRtcTransport
