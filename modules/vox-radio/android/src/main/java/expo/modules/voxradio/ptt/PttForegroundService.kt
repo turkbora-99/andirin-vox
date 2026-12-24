@@ -31,8 +31,12 @@ import expo.modules.voxradio.RadioEventHub
 import expo.modules.voxradio.RadioRuntimeState
 import expo.modules.voxradio.audio.OpusCodec
 import expo.modules.voxradio.audio.PassThroughOpusCodec
+import expo.modules.voxradio.audio.WanOpusCodec
+import expo.modules.voxradio.network.EncodedPacketJitterBuffer
 import expo.modules.voxradio.network.FrameJitterBuffer
+import expo.modules.voxradio.network.RadioTransport
 import expo.modules.voxradio.network.UdpRadioTransport
+import expo.modules.voxradio.network.WanWebRtcTransport
 import expo.modules.voxradio.protocol.FrameType
 import expo.modules.voxradio.protocol.PacketReplayGuard
 import expo.modules.voxradio.protocol.RadioPacket
@@ -72,6 +76,8 @@ class PttForegroundService : Service() {
     const val EXTRA_ACCURACY = "accuracyM"
     const val EXTRA_ALTITUDE = "altitudeM"
     const val EXTRA_ENCRYPTION = "encryptionEnabled"
+    const val EXTRA_NETWORK_MODE = "networkMode"
+    const val EXTRA_API_BASE_URL = "apiBaseUrl"
 
     private const val NOTIFICATION_CHANNEL = "andirinvox-radio"
     private const val NOTIFICATION_ID = 42190
@@ -81,6 +87,7 @@ class PttForegroundService : Service() {
   }
 
   private data class StationPresence(val lastSeenElapsedMs: Long, val lastSeenMs: Long, val rttMs: Long?)
+  private enum class PacketTransport { LAN, WAN }
 
   private val serviceExecutor = Executors.newSingleThreadExecutor { r -> Thread(r, "andirinvox-ptt-service") }
   private val heartbeatExecutor: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor { r -> Thread(r, "andirinvox-lease") }
@@ -91,9 +98,13 @@ class PttForegroundService : Service() {
   private val secureRandom = SecureRandom()
   private val sendLock = Any()
   private val jitter = FrameJitterBuffer(8)
-  private val codec: OpusCodec = PassThroughOpusCodec()
+  private val encodedJitter = EncodedPacketJitterBuffer(8, WanOpusCodec.MAX_OPUS_PACKET_BYTES + 1)
+  @Volatile private var codec: OpusCodec = PassThroughOpusCodec()
+  @Volatile private var wanCodec: WanOpusCodec? = null
+  private var wanCodecUnavailableReason: String? = null
 
-  @Volatile private var transport: UdpRadioTransport? = null
+  @Volatile private var transports: List<RadioTransport> = emptyList()
+  @Volatile private var wanTransport: WanWebRtcTransport? = null
   @Volatile private var running = false
   @Volatile private var audioRecord: AudioRecord? = null
   @Volatile private var audioTrack: AudioTrack? = null
@@ -118,6 +129,8 @@ class PttForegroundService : Service() {
   private var port = 42190
   private var channel = 1
   private var encryptionEnabled = false
+  private var networkMode = "LAN"
+  private var apiBaseUrl = ""
   private var secret = ByteArray(0)
   private var senderId = ""
   private var senderName = "Andırın VOX"
@@ -257,6 +270,21 @@ class PttForegroundService : Service() {
     senderId = intent.getStringExtra(EXTRA_SENDER_ID).orEmpty().trim()
     senderName = intent.getStringExtra(EXTRA_SENDER_NAME) ?: "Andırın VOX"
     encryptionEnabled = intent.getBooleanExtra(EXTRA_ENCRYPTION, false)
+    networkMode = intent.getStringExtra(EXTRA_NETWORK_MODE) ?: "LAN"
+    apiBaseUrl = intent.getStringExtra(EXTRA_API_BASE_URL).orEmpty()
+    require(networkMode in setOf("LAN", "WAN", "HYBRID")) { "Network mode is invalid" }
+    require(networkMode == "LAN" || encryptionEnabled) { "AES-GCM encryption is mandatory for WAN and HYBRID" }
+    wanCodec = null
+    wanCodecUnavailableReason = null
+    if (networkMode != "LAN") {
+      try {
+        wanCodec = WanOpusCodec()
+      } catch (error: Exception) {
+        if (networkMode == "WAN") throw error
+        wanCodecUnavailableReason = error.message ?: "WAN Opus codec başlatılamadı"
+      }
+    }
+    codec = wanCodec ?: PassThroughOpusCodec()
     require(senderId.isNotEmpty()) { "Station ID is required" }
     sessionId = secureRandom.nextInt().toLong() and 0xffffffffL
     sequences.values.forEach { it.set(0) }
@@ -271,31 +299,123 @@ class PttForegroundService : Service() {
   }
 
   private fun openTransport() {
+    val opened = mutableListOf<RadioTransport>()
     try {
-      val opened = UdpRadioTransport(
-        applicationContext,
-        groupAddress,
-        port,
-        onDatagram = { bytes -> serviceExecutor.execute { handleDatagram(bytes) } },
-        onFailure = { message -> serviceExecutor.execute { failSession(message) } },
-      )
-      opened.start()
-      transport = opened
+      if (networkMode != "WAN") {
+        var udp: UdpRadioTransport? = null
+        val created = UdpRadioTransport(
+          applicationContext,
+          groupAddress,
+          port,
+          onDatagram = { bytes -> postService { handleDatagram(bytes, PacketTransport.LAN) } },
+          onFailure = { message -> udp?.let { failed -> postService { handleTransportFailure(failed, message) } } },
+        )
+        udp = created
+        try {
+          created.start()
+          opened.add(created)
+        } catch (error: Exception) {
+          if (networkMode == "LAN") throw error
+          emitStatus("WARNING", "HYBRID: LAN multicast açılamadı; WAN deneniyor")
+        }
+      }
+      if (networkMode != "LAN" && wanCodec != null) {
+        var wan: WanWebRtcTransport? = null
+        try {
+          val created = WanWebRtcTransport(
+            context = applicationContext,
+            apiBaseUrl = apiBaseUrl,
+            group = groupAddress,
+            port = port,
+            channel = channel,
+            secret = secret.copyOf(),
+            onPacket = { bytes -> postService { handleDatagram(bytes, PacketTransport.WAN) } },
+            onReadiness = { _, _, detail -> postService {
+              if (running) updateTransportStatus(detail)
+            } },
+            onFailure = { message -> wan?.let { failed -> postService { handleTransportFailure(failed, message) } } },
+          )
+          wan = created
+          wanTransport = created
+          opened.add(created)
+        } catch (error: Exception) {
+          if (networkMode == "WAN" || opened.isEmpty()) throw error
+          emitStatus("WARNING", "HYBRID: WAN açılamadı; LAN devam ediyor")
+        }
+      }
+      if (networkMode == "HYBRID" && wanCodec == null) {
+        emitStatus("WARNING", "HYBRID: ${wanCodecUnavailableReason ?: "Opus hazır değil"}; LAN devam ediyor")
+      }
+      transports = opened.toList()
+      if (transports.isEmpty()) throw IllegalStateException("Hiçbir taşıma yolu açılamadı")
+      try {
+        wanTransport?.start()
+      } catch (error: Exception) {
+        val wan = wanTransport
+        if (networkMode != "HYBRID" || transports.none { it is UdpRadioTransport }) throw error
+        transports = transports.filterNot { it === wan }
+        wanTransport = null
+        try { wan?.close() } catch (_: Exception) { }
+        emitStatus("WARNING", "HYBRID: WAN başlatılamadı; LAN devam ediyor")
+      }
       if (running) {
         acquireCpuWakeLock()
-        emitStatus("IDLE", "Multicast hazır")
-        updateNotification("Kanal $channel · yerel ağ hazır")
+        updateTransportStatus()
         scheduleLeaseCheck()
         scheduleStationHeartbeat()
       }
     } catch (error: Exception) {
+      transports = emptyList()
+      wanTransport = null
+      opened.forEach { try { it.close() } catch (_: Exception) { } }
       failSession(error.message ?: "Yerel UDP ağı açılamadı")
     }
+  }
+
+  private fun updateTransportStatus(fallbackDetail: String? = null) {
+    if (!running) return
+    val udpReady = transports.any { it is UdpRadioTransport }
+    val wanReady = transports.any { it === wanTransport } && wanTransport?.isReady == true
+    val (state, detail) = when (networkMode) {
+      "LAN" -> if (udpReady) "IDLE" to "Multicast hazır" else "CONNECTING" to (fallbackDetail ?: "Yerel multicast bekleniyor")
+      "WAN" -> if (wanReady) "IDLE" to (fallbackDetail ?: "WAN hazır · Opus/16000/1/20ms") else "CONNECTING" to (fallbackDetail ?: "WAN eş istasyonu bekleniyor")
+      else -> when {
+        udpReady && wanReady -> "IDLE" to "HYBRID · LAN + WAN hazır"
+        udpReady -> "IDLE" to "HYBRID · LAN hazır; WAN eş istasyonu bekleniyor"
+        wanReady -> "IDLE" to "HYBRID · WAN hazır; LAN kullanılamıyor"
+        transports.isNotEmpty() -> "CONNECTING" to (fallbackDetail ?: "HYBRID · kullanılabilir eş yolu bekleniyor")
+        else -> "CONNECTING" to (fallbackDetail ?: "HYBRID · taşıma yolu bekleniyor")
+      }
+    }
+    emitStatus(state, detail)
+    updateNotification("Kanal $channel · $detail")
+  }
+
+  private fun handleTransportFailure(transport: RadioTransport, message: String) {
+    if (!running || transports.none { it === transport }) return
+    transports = transports.filterNot { it === transport }
+    if (transport === wanTransport) wanTransport = null
+    try { transport.close() } catch (_: Exception) { }
+    if (transports.isEmpty()) {
+      failSession(message)
+      return
+    }
+    updateTransportStatus()
+    val name = if (transport is UdpRadioTransport) "LAN" else "WAN"
+    emitStatus("WARNING", "$name taşıması kesildi; diğer taşıma çalışmaya devam ediyor. $message")
   }
 
   private fun beginTransmit() {
     if (!running) {
       emitStatus("ERROR", "Önce yerel kanala bağlanın")
+      return
+    }
+    if (networkMode == "WAN" && wanTransport?.isReady != true) {
+      emitStatus("WARNING", "WAN ses aktarımı için eş istasyonu ve codec onayı bekleniyor")
+      return
+    }
+    if (networkMode == "HYBRID" && transports.none { it is UdpRadioTransport } && wanTransport?.isReady != true) {
+      emitStatus("WARNING", "HYBRID yayın için en az bir eş taşıma hazır olmalı")
       return
     }
     expireRemoteSpeaker()
@@ -376,7 +496,7 @@ class PttForegroundService : Service() {
           if (read > 0 && transmitting) {
             val frame = if (read == frameBytes) input.copyOf() else ByteArray(frameBytes).also { input.copyInto(it, endIndex = read.coerceAtMost(frameBytes)) }
             emitAudioLevel(frame)
-            sendFrame(FrameType.AUDIO, codec.encode(frame))
+            sendFrame(FrameType.AUDIO, frame)
           } else if (read < 0) {
             postService { if (transmitting) endTransmit("ERROR") }
             break
@@ -406,7 +526,16 @@ class PttForegroundService : Service() {
     }
     if (nextState == "IDLE") setState("IDLE", null, null)
     else if (nextState == "ERROR") emitStatus("ERROR", "Ses iletimi durdu")
-    updateNotification("Kanal $channel · yerel ağ hazır")
+    val linkStatus = when {
+      networkMode == "LAN" -> "yerel ağ hazır"
+      networkMode == "WAN" && wanTransport?.isReady == true -> "WAN hazır"
+      networkMode == "WAN" -> "WAN eş istasyonu bekleniyor"
+      transports.any { it is UdpRadioTransport } && wanTransport?.isReady == true -> "HYBRID · LAN + WAN hazır"
+      transports.any { it is UdpRadioTransport } -> "HYBRID · LAN hazır"
+      wanTransport?.isReady == true -> "HYBRID · WAN hazır"
+      else -> "HYBRID · taşıma yolu bekleniyor"
+    }
+    updateNotification("Kanal $channel · $linkStatus")
   }
 
   private fun releaseCapture() {
@@ -447,8 +576,16 @@ class PttForegroundService : Service() {
       track.play()
       playoutTask = heartbeatExecutor.scheduleAtFixedRate({
         try {
-          val (_, packet) = jitter.poll() ?: return@scheduleAtFixedRate
-          val pcm = packet?.let(codec::decode) ?: ByteArray(PassThroughOpusCodec.FRAME_BYTES)
+          val (_, packet) = (if (networkMode == "LAN") jitter.poll() else encodedJitter.poll())
+            ?: return@scheduleAtFixedRate
+          val pcm = when {
+            packet == null -> ByteArray(PassThroughOpusCodec.FRAME_BYTES)
+            networkMode == "HYBRID" -> HybridAudioPayload.unpack(packet)?.let { (isOpus, payload) ->
+              if (isOpus) wanCodec?.decode(payload) ?: ByteArray(PassThroughOpusCodec.FRAME_BYTES) else payload
+            } ?: ByteArray(PassThroughOpusCodec.FRAME_BYTES)
+            networkMode == "LAN" -> packet
+            else -> codec.decode(packet)
+          }
           track.write(pcm, 0, pcm.size, AudioTrack.WRITE_BLOCKING)
         } catch (_: Exception) {
           // Playout is best-effort; lease timeout or END closes the track below.
@@ -464,13 +601,14 @@ class PttForegroundService : Service() {
     playoutTask?.cancel(true)
     playoutTask = null
     jitter.reset()
+    encodedJitter.reset()
     val track = audioTrack
     audioTrack = null
     try { if (track?.playState == AudioTrack.PLAYSTATE_PLAYING) track.stop() } catch (_: Exception) { }
     try { track?.release() } catch (_: Exception) { }
   }
 
-  private fun handleDatagram(bytes: ByteArray) {
+  private fun handleDatagram(bytes: ByteArray, source: PacketTransport) {
     if (!running) return
     val packet = RadioProtocol.decode(bytes, secret, encryptionEnabled) ?: return
     if (packet.channel != channel || packet.senderId == senderId) return
@@ -511,7 +649,13 @@ class PttForegroundService : Service() {
           startPlayback()
           if (!running) return
         }
-        jitter.offer(packet.sequence, packet.payload)
+        when (networkMode) {
+          "LAN" -> jitter.offer(packet.sequence, packet.payload)
+          "WAN" -> encodedJitter.offer(packet.sequence, packet.payload)
+          else -> HybridAudioPayload.pack(source == PacketTransport.WAN, packet.payload)?.let { tagged ->
+            encodedJitter.offer(packet.sequence, tagged)
+          }
+        }
       }
       FrameType.END -> {
         if (activeSpeakerId == packet.senderId && activeSpeakerSessionId == packet.sessionId && stateMachine.receiveEnd(packet.senderId)) {
@@ -582,20 +726,28 @@ class PttForegroundService : Service() {
     try {
       synchronized(sendLock) {
         if (type == FrameType.AUDIO && !transmitting) return
-        val target = transport ?: return
-        val packet = RadioPacket(
-          type = type,
-          channel = channel,
-          sequence = sequences.getValue(type).getAndUpdate { (it + 1) and 0xffffffffL },
-          timestampMs = System.currentTimeMillis(),
-          senderId = senderId,
-          payload = payload,
-          sessionId = sessionId,
-        )
-        target.send(RadioProtocol.encode(packet, secret, encryptionEnabled))
+        val targets = transports
+        if (targets.isEmpty()) return
+        val sequence = sequences.getValue(type).getAndUpdate { (it + 1) and 0xffffffffL }
+        val timestamp = System.currentTimeMillis()
+        targets.forEach { target ->
+          try {
+            val transportPayload = if (type == FrameType.AUDIO) when {
+              networkMode == "LAN" -> payload
+              networkMode == "WAN" -> codec.encode(payload)
+              target is UdpRadioTransport -> payload
+              else -> codec.encode(payload)
+            } else payload
+            val packet = RadioPacket(type, channel, sequence, timestamp, senderId, transportPayload, sessionId)
+            target.send(RadioProtocol.encode(packet, secret, encryptionEnabled))
+          } catch (error: Exception) {
+            val detail = error.message ?: "Radio packet could not be sent"
+            postService { if (running) handleTransportFailure(target, detail) }
+          }
+        }
       }
     } catch (error: Exception) {
-      val detail = error.message ?: "UDP paket gönderilemedi"
+      val detail = error.message ?: "Radio packet could not be sent"
       postService { if (running) failSession(detail) }
     }
   }
@@ -682,7 +834,8 @@ class PttForegroundService : Service() {
     val dbfs = 20.0 * log10(rms.coerceAtLeast(0.000001))
     RadioEventHub.emit("onAudioLevel", mapOf(
       "dbfs" to dbfs, "aec" to (aec?.enabled == true), "ns" to (ns?.enabled == true),
-      "agc" to (agc?.enabled == true), "codec" to "PCM16", "bitrateKbps" to 256,
+      "agc" to (agc?.enabled == true), "codec" to when (networkMode) { "LAN" -> "PCM16"; "WAN" -> "Opus"; else -> if (wanCodec == null) "PCM16" else "PCM16/Opus" },
+      "bitrateKbps" to if (networkMode == "LAN" || (networkMode == "HYBRID" && wanCodec == null)) 256 else WanOpusCodec.BITRATE_BPS / 1_000,
     ))
   }
 
@@ -783,9 +936,11 @@ class PttForegroundService : Service() {
     stationHeartbeatTask = null
     txTimeoutTask?.cancel(false)
     txTimeoutTask = null
-    val activeTransport = transport
-    transport = null
-    try { activeTransport?.close() } catch (_: Exception) { }
+    val activeTransports = transports
+    transports = emptyList()
+    wanTransport = null
+    wanCodec = null
+    activeTransports.forEach { try { it.close() } catch (_: Exception) { } }
     try { multicastWakeLock?.takeIf { it.isHeld }?.release() } catch (_: Exception) { }
     multicastWakeLock = null
     synchronized(sendLock) {

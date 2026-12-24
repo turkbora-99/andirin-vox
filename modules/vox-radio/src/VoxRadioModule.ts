@@ -1,9 +1,12 @@
 import { NativeModule, requireNativeModule } from "expo";
 
-import type { VoxRadioEvents, VoxRadioMessage, VoxRadioLocation, VoxRadioSessionConfig, VoxRadioStatus } from "./VoxRadio.types";
+import type { VoxRadioEvents, VoxRadioMessage, VoxRadioLocation, VoxRadioSessionConfig, VoxRadioStatus, VoxRadioTransportCapabilities } from "./VoxRadio.types";
+import type { NetworkMode } from "@/lib/network-mode";
 
 declare class VoxRadioModule extends NativeModule<VoxRadioEvents> {
   startSession(group: string, port: number, channel: number, secret: string, senderId: string, senderName: string, encryptionEnabled: boolean): Promise<boolean>;
+  getTransportCapabilities?(): VoxRadioTransportCapabilities;
+  startWebRtcSession?(group: string, port: number, channel: number, secret: string, senderId: string, senderName: string, encryptionEnabled: boolean, networkMode: NetworkMode, apiBaseUrl: string): Promise<boolean>;
   pressToTalk(): void;
   releaseToTalk(): void;
   sendText(text: string): void;
@@ -15,4 +18,4 @@ declare class VoxRadioModule extends NativeModule<VoxRadioEvents> {
 const nativeModule = requireNativeModule<VoxRadioModule>("VoxRadio");
 
 export default nativeModule;
-export type { VoxRadioEvents, VoxRadioMessage, VoxRadioLocation, VoxRadioSessionConfig, VoxRadioStatus };
+export type { VoxRadioEvents, VoxRadioMessage, VoxRadioLocation, VoxRadioSessionConfig, VoxRadioStatus, VoxRadioTransportCapabilities };

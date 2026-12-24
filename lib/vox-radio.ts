@@ -1,9 +1,12 @@
 import { Platform } from "react-native";
 
-import type { LocalHotspot, VoxRadioEvents, WifiStatus } from "@/modules/vox-radio/src/VoxRadio.types";
+import type { NetworkMode } from "@/lib/network-mode";
+import type { LocalHotspot, VoxRadioEvents, VoxRadioTransportCapabilities, WifiStatus } from "@/modules/vox-radio/src/VoxRadio.types";
 
 type NativeRadioBridge = {
   startSession: (group: string, port: number, channel: number, secret: string, senderId: string, senderName: string, encryptionEnabled: boolean) => Promise<boolean>;
+  getTransportCapabilities?: () => VoxRadioTransportCapabilities;
+  startWebRtcSession?: (group: string, port: number, channel: number, secret: string, senderId: string, senderName: string, encryptionEnabled: boolean, networkMode: NetworkMode, apiBaseUrl: string) => Promise<boolean>;
   pressToTalk: () => void;
   releaseToTalk: () => void;
   sendText: (text: string) => void;

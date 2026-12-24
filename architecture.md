@@ -1,6 +1,6 @@
 # Andırın VOX — Mimari ve Tasarım
 
-Andırın VOX, aynı yerel Wi‑Fi veya hotspot ağı üzerindeki istasyonlar için Android odaklı bir PTT arayüzüdür. Dört sekme `Telsiz`, `Arazi`, `Mesajlar` ve `Ayarlar` olarak kalır. Web/Expo Go önizlemesi gerçek UDP, mikrofon veya Android servis davranışı sağlamaz.
+Andırın VOX Android odaklı bir PTT arayüzüdür: LAN modu mevcut Wi‑Fi/hotspot UDP multicast yolunu, WAN modu WebRTC DataChannel'i, Otomatik Hibrit ise iki taşımanın eşzamanlı çalışmasını hedefler. Dört sekme `Telsiz`, `Arazi`, `Mesajlar` ve `Ayarlar` olarak kalır. Web/Expo Go önizlemesi gerçek UDP, WebRTC, mikrofon veya Android servis davranışı sağlamaz.
 
 ## Tasarım sistemi
 
@@ -20,6 +20,16 @@ Renk, tipografi, aralık, geometri ve durum tokenlarının kanonik kaynağı [`d
 8. `modules/vox-radio/src` Expo Modules sözleşmesidir. `modules/vox-radio/android` Kotlin protokolü, UDP taşıması, ses I/O ve foreground servisini içerir.
 9. Tek seferlik konum `expo-location` ile foreground'da okunur. Canlı paylaşım ayrı, varsayılanı kapalı bir native opt-in'dir: kullanıcı görünür ekran üzerinden foreground konum izni verir, native radyo foreground service'ini `location` türüne yükseltir ve 5 saniye/5 metre eşiğinde HMAC doğrulamalı `LIVE_LOCATION=7` frame'i yollar. Arka plan konum izni istenmez; Android'in devam eden foreground-service bildirimi paylaşım açıkken görünür. Oturum kapanması veya kullanıcının durdurması listener'ı kaldırır.
 10. Ayarlar'daki ağ kısayolları Android `Linking.sendIntent` ile Wi‑Fi (`android.settings.WIFI_SETTINGS`) veya tethering (`android.settings.TETHER_SETTINGS`) ekranını açar. OEM ekranı sunmazsa genel sistem Ayarları'na düşer; ağ bağlantısı uygulama tarafından kurulmaz.
+
+## WAN ve hibrit taşıma
+
+LAN taşıması `UdpRadioTransport` ve mevcut v2/v3 radyo paketlerini kullanmaya devam eder. WAN aynı kimlik doğrulamalı radyo paketini DTLS'li WebRTC DataChannel içinde taşır; uygulama AES-256-GCM/HMAC katmanı, DataChannel/DTLS'den bağımsız olarak korunur. HMAC anahtarı HTTP veya signaling mesajına eklenmez. Oda kimliği `HMAC-SHA256(channelKey, "andirinvox-room-v1|group|port|channel")` bağlamından; oda capability proof'u ise farklı v1 bağlamından türetilir. Sunucu yalnızca geçici proof hash'ini bellekte tutar, ham kanal anahtarını almaz veya loglamaz.
+
+WSS `/api/wan-signaling` sadece `join`, `offer`, `answer` ve `ice` mesajlarını geçici olarak iletir. İlk peer oda capability proof'unu kurar; sonraki peers aynı proof'u sunmadan odaya giremez. TURN credential endpoint'i yalnız etkin odada proof'u doğrulayınca kısa TTL Coturn REST credential verir. Oda ve peer state'i tek backend process'indedir; dağıtım tek instance olarak sınırlandırılır. Coturn'ta total/user quota ve bitrate limitleri, edge'de TLS ve IP hız sınırı gerekir. Oda proof'u istasyon kimliği veya kanal anahtarından bağımsız bir yetki sistemi değildir; ortak anahtarı bilen herkes katılabilir ve grup içi kötü niyete karşı per-station identity sağlamaz.
+
+WAN audio codec'i 16 kHz mono, 20 ms Opus hedefiyle kullanılır; iki peer uyumlu codec protokol el sıkışmasını tamamlamadan `AUDIO` yayınlanmaz. LAN codec'i ham PCM16 olarak değişmeden kalır. HYBRID aynı mantıksal audio frame'in tür, oturum ve sıra numarasını iki yolda korur; ses payload'ları ise aynı değildir: LAN legacy uyumlu PCM16, WAN Opus taşır. Alıcı önce HMAC/replay doğrulaması yapar, sonra geliş taşımasına göre jitter buffer içinde PCM/Opus etiketini kullanır; aynı sıra numaralı ikinci frame replay guard tarafından atılır. Kontrol, metin ve konum yükleri iki yolda aynı kalır. ICE restart `ConnectivityManager.NetworkCallback` ağ değişiminde denenir. Bir taşıma kaybolup diğeri çalışıyorsa oturum sürer ve kullanılabilir yol durumu gösterilir; ikisi de yoksa oturum kapatılır.
+
+WAN WebRTC Android taşıması, WSS istemcisi, TURN credential alımı, peer discovery, DataChannel routing, ICE restart ve çift link lifecycle'ı tamamlanıp Android compile + gerçek cihaz testi geçmeden `webRtc:true` bildirmemelidir. Self-host Docker/Caddy/Coturn paketi yalnız dağıtım talimatı/konfigürasyon şablonudur; ücretli sunucu veya servis başlatılmış değildir.
 
 ## Paket protokolü
 
@@ -45,7 +55,7 @@ Anahtar bütün eşlerde ortaktır. İstasyon kimliği tek başına kriptografik
 
 `LOCATION` ve `LIVE_LOCATION` yükü 24 bayttır: enlem double, boylam double, doğruluk float (`-1` bilinmiyor), rakım float (NaN bilinmiyor). Tek-seferlik `LOCATION` mesaj/unread üretir; `LIVE_LOCATION` yalnız geçici konum telemetrisini günceller. `TEXT` 1–512 UTF‑8 bayttır. Mesaj arayüzü 180 karakter sınırı uygular.
 
-`AUDIO` gerçek Opus değildir. Ses 16 kHz mono PCM16, 20 ms ve 640 bayt/çerçevedir; ham örnek hızı yaklaşık 256 kbit/s'dir. Opus sınıfı yalnız entegrasyon arayüzüdür.
+Mikrofondan alınan çerçeve 16 kHz mono PCM16, 20 ms ve 640 bayttır. LAN'da PCM olarak gönderilir (yaklaşık 256 kbit/s ham örnek hızı); WAN'da gerçek Concentus Opus kodlayıcısı 20 kbit/s hedefiyle değişken uzunluklu paket üretir. HYBRID her taşıma için bu iki ayrı yük biçimini kullanır; codec işaretleyicisi yalnız cihaz içi jitter buffer'a eklenir, eski LAN wire formatı değişmez.
 
 ## Android servis ve telemetri
 

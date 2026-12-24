@@ -3,7 +3,6 @@ package expo.modules.voxradio.network
 import android.content.Context
 import android.net.wifi.WifiManager
 import expo.modules.voxradio.protocol.RadioProtocol
-import java.io.Closeable
 import java.net.DatagramPacket
 import java.net.InetAddress
 import java.net.NetworkInterface
@@ -17,7 +16,7 @@ class UdpRadioTransport(
   private val port: Int,
   private val onDatagram: (ByteArray) -> Unit,
   private val onFailure: (String) -> Unit,
-) : Closeable {
+) : RadioTransport {
   private val appContext = context.applicationContext
   private val running = AtomicBoolean(false)
   @Volatile private var socket: MulticastSocket? = null
@@ -81,7 +80,7 @@ class UdpRadioTransport(
       }
   }
 
-  fun send(bytes: ByteArray) {
+  override fun send(bytes: ByteArray) {
     require(bytes.size <= RadioProtocol.MAX_PACKET_BYTES) { "UDP frame exceeds maximum datagram size" }
     val opened = socket ?: throw IllegalStateException("UDP transport is not connected")
     val address = group ?: throw IllegalStateException("UDP multicast group is unavailable")

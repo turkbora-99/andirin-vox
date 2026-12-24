@@ -1,0 +1,19 @@
+.git
+node_modules
+.expo
+dist
+.env
+.env.*
+!.env.example
+*.log
+*.tsbuildinfo
+
+# The runtime image only needs the Express backend and shared server modules.
+app/
+assets/
+components/
+hooks/
+lib/
+modules/
+src/
+docs/

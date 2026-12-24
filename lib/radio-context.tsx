@@ -7,18 +7,20 @@ import { createContext, useCallback, useContext, useEffect, useMemo, useRef, use
 import { Linking, PermissionsAndroid, Platform } from "react-native";
 import { utf8ToBytes } from "@noble/hashes/utils";
 
+import { getApiBaseUrl } from "@/constants/oauth";
 import { getNativeRadio } from "@/lib/vox-radio";
 import { retainActiveLiveLocations, retainFreshActiveLiveLocations, type LivePeerLocation } from "@/lib/live-location";
 import { hasValidCommonKey, MIN_COMMON_KEY_BYTES } from "@/lib/radio-key";
+import { hasAvailableWebRtcTransport, normalizeNetworkMode, requiresEncryption, requiresWebRtc, requiresWebRtcAvailability, type NetworkMode } from "@/lib/network-mode";
 import { PttStateMachine, type PttState } from "@/src/ptt/state-machine";
 import type { VoxRadioLocation, VoxRadioMessage, WifiStatus } from "@/modules/vox-radio/src/VoxRadio.types";
 
 type ConnectionMode = "disconnected" | "native" | "demo";
-type RadioSettings = { alias: string; stationId: string; group: string; port: number; channel: number; encryptionEnabled: boolean };
+type RadioSettings = { alias: string; stationId: string; group: string; port: number; channel: number; encryptionEnabled: boolean; networkMode: NetworkMode };
 type SharedLocation = { latitude: number; longitude: number; accuracyM: number | null; altitudeM: number | null; timestampMs: number };
 type ChatMessage = { id: string; senderId: string; senderName: string; text: string; timestampMs: number; local: boolean; location?: SharedLocation };
 type StationTelemetry = { senderId: string; lastSeenMs: number; rttMs: number | null };
-type AudioTelemetry = { dbfs: number; aec: boolean; ns: boolean; agc: boolean; codec: "PCM16"; bitrateKbps: number };
+type AudioTelemetry = { dbfs: number; aec: boolean; ns: boolean; agc: boolean; codec: "PCM16" | "Opus"; bitrateKbps: number };
 
 const PREFS_KEY = "andirinvox.preferences.v1";
 const SECRET_KEY = "andirinvox.channel-secret.v1";
@@ -27,7 +29,7 @@ const DEFAULT_GROUP = "239.255.42.1";
 const DEFAULT_PORT = 42190;
 const CHANNELS = [1, 2, 3, 4, 5, 6, 7, 8] as const;
 const makeStationId = () => `AV-${Math.random().toString(36).slice(2, 7).toUpperCase()}`;
-const DEFAULTS: RadioSettings = { alias: "Andırın İstasyonu", stationId: makeStationId(), group: DEFAULT_GROUP, port: DEFAULT_PORT, channel: 1, encryptionEnabled: false };
+const DEFAULTS: RadioSettings = { alias: "Andırın İstasyonu", stationId: makeStationId(), group: DEFAULT_GROUP, port: DEFAULT_PORT, channel: 1, encryptionEnabled: false, networkMode: "LAN" };
 
 function validPttState(value: string): value is PttState {
   return value === "IDLE" || value === "TRANSMITTING" || value === "RECEIVING" || value === "CHANNEL_BUSY";
@@ -133,7 +135,8 @@ export function RadioProvider({ children }: PropsWithChildren) {
         const raw = await AsyncStorage.getItem(PREFS_KEY);
         if (raw && mounted) {
           const saved = JSON.parse(raw) as Partial<RadioSettings>;
-          setSettings({ ...DEFAULTS, ...saved, port: Number(saved.port ?? DEFAULT_PORT), channel: Number(saved.channel ?? 1), encryptionEnabled: saved.encryptionEnabled === true });
+          const networkMode = normalizeNetworkMode(saved.networkMode);
+          setSettings({ ...DEFAULTS, ...saved, port: Number(saved.port ?? DEFAULT_PORT), channel: Number(saved.channel ?? 1), networkMode, encryptionEnabled: requiresEncryption(networkMode) || saved.encryptionEnabled === true });
         }
       } catch {
         if (mounted) showToast("Kaydedilmiş tercihler okunamadı; varsayılanlar kullanılıyor.");
@@ -176,9 +179,10 @@ export function RadioProvider({ children }: PropsWithChildren) {
       if (event.state === "TRANSMITTING") setTxStartedAt((current) => current ?? Date.now());
       else if (validPttState(event.state)) setTxStartedAt(null);
       setConnected(event.connected);
-      if (event.connected && event.state === "IDLE" && event.detail === "Multicast hazır") {
+      if (event.state === "CONNECTING") setLocalReady(false);
+      if (event.connected && event.state === "IDLE" && (event.detail === "Multicast hazır" || event.detail.startsWith("WAN hazır ·") || event.detail.startsWith("HYBRID ·"))) {
         setLocalReady(true);
-        showToast("Bu telefonun yerel oturumu hazır; eş telefon bulunduğu anlamına gelmez.");
+        showToast(event.detail === "Multicast hazır" ? "Bu telefonun yerel oturumu hazır; eş telefon bulunduğu anlamına gelmez." : event.detail.startsWith("WAN hazır ·") ? "WAN eş istasyonu ve Opus codec uyumu hazır." : "Hibrit oturumda en az bir taşıma yolu hazır.");
       }
       if (event.state === "ERROR" || !event.connected) {
         setLocalReady(false);
@@ -238,7 +242,8 @@ export function RadioProvider({ children }: PropsWithChildren) {
   const saveSettings = useCallback(async (next: RadioSettings, secret: string) => {
     const alias = next.alias.trim();
     const stationId = next.stationId.trim();
-    const normalized = { ...next, alias, stationId, group: next.group.trim(), encryptionEnabled: next.encryptionEnabled === true };
+    const networkMode = normalizeNetworkMode(next.networkMode);
+    const normalized = { ...next, alias, stationId, group: next.group.trim(), networkMode, encryptionEnabled: requiresEncryption(networkMode) || next.encryptionEnabled === true };
     const stationIdBytes = utf8ToBytes(stationId).length;
     if (!alias || alias.length > 32) { showToast("İstasyon adı 1–32 karakter olmalı."); return false; }
     if (stationIdBytes < 1 || stationIdBytes > 32) { showToast("İstasyon kimliği UTF-8 olarak 1–32 bayt olmalı."); return false; }
@@ -265,6 +270,19 @@ export function RadioProvider({ children }: PropsWithChildren) {
 
   const connect = useCallback(async () => {
     if (connected) return;
+    if (requiresEncryption(settings.networkMode) && !settings.encryptionEnabled) {
+      showToast("WAN ve HYBRID modlarında AES-GCM şifreleme zorunludur. Ayarlar'ı kaydedip yeniden deneyin.");
+      return;
+    }
+    if (requiresWebRtcAvailability(settings.networkMode) && !hasAvailableWebRtcTransport(native)) {
+      showToast("WAN bağlantısı başlatılamadı: bu native derlemede WebRTC ağ taşıması kullanılamıyor.");
+      return;
+    }
+    const apiBaseUrl = requiresWebRtc(settings.networkMode) ? getApiBaseUrl().trim() : "";
+    if (requiresWebRtcAvailability(settings.networkMode) && !apiBaseUrl) {
+      showToast("WAN başlatılamadı: API sunucu adresi yapılandırılmamış.");
+      return;
+    }
     if (!native) {
       setConnectionMode("demo");
       setConnected(true);
@@ -298,8 +316,13 @@ export function RadioProvider({ children }: PropsWithChildren) {
       setLocalReady(false);
       setPttState("IDLE");
       showToast("Yerel radyo servisi başlatılıyor…");
-      const ok = await native.startSession(settings.group, settings.port, settings.channel, channelSecret, settings.stationId, settings.alias, settings.encryptionEnabled);
+      const sessionArguments = [settings.group, settings.port, settings.channel, channelSecret, settings.stationId, settings.alias, settings.encryptionEnabled] as const;
+      const canAttemptWebRtc = settings.networkMode === "WAN" || (settings.networkMode === "HYBRID" && typeof native.startWebRtcSession === "function");
+      const ok = canAttemptWebRtc
+        ? await native.startWebRtcSession!(...sessionArguments, settings.networkMode, apiBaseUrl)
+        : await native.startSession(...sessionArguments);
       if (!ok) throw new Error("Native radio session declined");
+      if (settings.networkMode === "HYBRID" && !canAttemptWebRtc) showToast("Bu native sürümde WAN taşıması yok; LAN multicast ile devam ediliyor.");
     } catch (error) {
       setConnected(false);
       setLocalReady(false);

@@ -2,7 +2,7 @@
 
 ## Ürün amacı
 
-Andırın VOX aynı Wi‑Fi veya telefon hotspot ağına bağlı istasyonlar arasında Android odaklı yerel PTT, kısa metin ve kullanıcı isteğiyle konum paylaşımı sunar. Uygulama kritik/yaşam güvenliği iletişimi için sertifikalı telsiz değildir.
+Andırın VOX Android odaklı PTT, kısa metin ve kullanıcının isteğiyle konum paylaşımı sunar. LAN modu mevcut Wi‑Fi/hotspot UDP multicast yolunu korur; WAN modu mobil veri dâhil WebRTC DataChannel üzerinden çalışır; Otomatik Hibrit iki yolu eşzamanlı kullanır ve kopya paketleri tekrar penceresiyle ayıklar. Uygulama kritik/yaşam güvenliği iletişimi için sertifikalı telsiz değildir.
 
 Dört sekme `Telsiz`, `Arazi`, `Mesajlar` ve `Ayarlar` olarak kalır. Koyu saha arayüzünde durumlar yazı, renk ve ikonla ayrılır. Safe-area ve status bar çakışmaları engellenir. Her sekmenin üst HUD'ı tek satır çağrı kimliği, kanal rozeti, bağlantı LED'i ve bilgi eylemi içerir.
 
@@ -11,7 +11,7 @@ Dört sekme `Telsiz`, `Arazi`, `Mesajlar` ve `Ayarlar` olarak kalır. Koyu saha 
 - Büyük PTT alanı basılı-tut davranışını kullanır. İsteğe bağlı kilit mandalı görünür ve kullanıcı tarafından elle bırakılabilir.
 - Native Android servisi en çok 30 saniyelik sürekli yayından sonra PTT'yi otomatik keser. UI sayacı/progress halkası aynı sınırı görünür kılar.
 - TX/RX/meşgul/boşta durumları ayrı kontrastla gösterilir. Son konuşmacı son anons sonrasında ekranda kalır.
-- VU dBFS, AEC/NS/AGC ve codec/bitrate yalnızca native ses telemetrisi varsa gösterilir. Ses yolu 16 kHz mono PCM16, 20 ms/640 bayt ve yaklaşık 256 kbit/s ham örnek hızıdır. Gerçek Opus codec yoktur.
+- VU dBFS, AEC/NS/AGC ve codec/bitrate yalnızca native ses telemetrisi varsa gösterilir. LAN ses yolu 16 kHz mono PCM16, 20 ms/640 bayt ve yaklaşık 256 kbit/s ham örnek hızını korur. WAN için Opus 16 kHz mono, 20 ms ve yaklaşık 20 kbit/s hedeflenir; yalnız codec eşleşmesi doğrulanmış WAN peer'leriyle kullanılır.
 - Aktif cihaz listesi Telsiz ve Mesajlar ekranlarında aynı ortak bileşenle sunulur. Yalnızca ortak anahtarla HMAC doğrulaması yapılmış ve son 8 saniye içinde geçerli trafik/heartbeat gözlenmiş istasyonlar listelenir. RTT yalnız heartbeat yanıtı veren uyumlu eşlerde ölçülür; AP isolation/multicast durumu `Doğrulanmadı` gösterilir.
 - Wi‑Fi/hotspot yokluğu, yerel radyo servisinin hazır olması ve doğrulanmış eş bulunması birbirinden ayrı durumlar olarak gösterilir. Yerel servis hazır olması veya Wi‑Fi bağlantısı tek başına eş bulunduğu anlamına gelmez.
 
@@ -45,6 +45,15 @@ Dört sekme `Telsiz`, `Arazi`, `Mesajlar` ve `Ayarlar` olarak kalır. Koyu saha 
 - QR/kopyalama kodu kanal, grup, port, anahtar ve şifreleme kipini içerir. Anahtar görüntüde ve JSON'da açıkça görünür; kod yalnız güvenilir kişilerle paylaşılır.
 - Multicast/AP isolation için otomatik doğrulama yapılmaz. Aktif eş sayısı yalnız gerçek native telemetri verisinden gösterilir ve eksik olabilir.
 
+## Ağ modları ve WAN taşıması
+
+- LAN (Multicast) yalnız mevcut UDP multicast taşımasını kullanır; WAN eklemesi bu modu, paket biçimini veya hotspot yönergelerini değiştirmez.
+- Mobil Veri (Röle/WebRTC) WSS signaling ile SDP/ICE değiştirir; medya/ses, metin ve konum uygulama paketleri WebRTC DataChannel üzerinden gider. CGNAT altında eşler arası yol kurulamazsa ICE/TURN rölesi gerekir; TURN olmadan CGNAT bağlantısı garanti edilmez.
+- Otomatik Hibrit LAN UDP ile WAN DataChannel'i aynı anda dener. Aynı oturum/sıra numaralı ses paketi LAN'a mevcut uyumlu PCM16 biçiminde, WAN'a Opus biçiminde taşınır; mesaj/konum/kontrol paketleri iki yolda aynı biçimdedir. Her iki bağlantıda da uygulama katmanı AES-GCM + HMAC doğrulaması zorunludur; kopya paketler mevcut replay penceresiyle elenir. Bir yolun hatası diğer yolu kapatmamalıdır. Tek yol ayaktaysa kullanılabilir yol gösterilir; hiçbir yol yoksa oturum hazır gösterilmez.
+- WAN ve Hibrit için AES-GCM kapalıyken oturum başlatılmaz. Ham kanal anahtarı hiçbir signaling, TURN veya başka HTTP endpoint'ine gönderilmez. Room ID ve room proof anahtardan ayrı HMAC bağlamlarıyla türetilir; relay uygulama payload'ını çözemez.
+- WAN DataChannel codec uyumu doğrulanmadan Opus ses çerçevesi gönderilmez. Ağ değişiminde WebRTC ICE restart denenir; başarısızlık bağlantı durumunda görünür kalır ve sahte çevrimiçi duruma çevrilmez.
+- Signaling odaları geçici/process-local'dir. Self-host kurulumunda TLS, TURN kota/bant genişliği sınırları, IP hız sınırları, secret rotasyonu ve tek backend instance şartları dağıtım dokümanında açıklanmalıdır. Hiçbir ücretli sunucu/servis kullanıcı onayı olmadan başlatılmaz.
+
 ## Protokol ve güvenlik
 
 Varsayılan grup `239.255.42.1`, UDP portu `42190`'dur. Paket sınırı dış HMAC etiketi dahil 1.200 bayttır. Şifreleme kapalıyken v2 HMAC'li açık paket, açıkken v3 AES-256-GCM + dış HMAC paket kullanılır. Şifreli payload 12 bayt nonce, ciphertext ve 16 bayt GCM etiketi içerir. Ayrıntılar `architecture.md` içindedir.
@@ -57,6 +66,6 @@ Sıra sayacı her paket türü ve oturum için ayrı unsigned 32 bit sayaçtır.
 
 - `pnpm check`, `pnpm test`, `pnpm lint` ve `pnpm exec expo install --check` proje içi doğrulamalardır.
 - Kotlin/JUnit kaynak testleri bulunur. Bu çalışma ortamında Android SDK, Gradle/adb ve cihaz olmadığı için Kotlin derlemesi, JUnit çalıştırması ve saha kabulü yapılmış değildir.
-- Özel Android build ve iki gerçek cihaz gereklidir. Web/Expo Go yalnız UI/demo davranışıdır.
+- Özel Android build ve iki gerçek cihaz gereklidir. Web/Expo Go yalnız UI/demo davranışıdır. WAN, native taşıma, ICE/TURN, hibrit geçiş ve Opus entegrasyonu Android derlemesi ve iki ağdaki gerçek cihaz testi tamamlanmadan çalışır kabul edilmez.
 - Multicast router/AP yalıtımı, ekran kilidi, OEM pil davranışı, ses seviyesi/efektler, konum izin akışı ve PTT cutoff gerçek cihazlarda test edilmelidir.
-- Gerçek Opus/JNI, hardware PTT garantisi, relay, teslim alındısı ve yaşam güvenliği sertifikası kapsam dışıdır.
+- Donanım PTT garantisi, teslim alındısı ve yaşam güvenliği sertifikası kapsam dışıdır. LAN ham PCM sözleşmesi korunur; WAN Opus ve TURN rölesi ayrı native/servis kabul testlerine tabidir.

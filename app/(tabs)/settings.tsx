@@ -1,29 +1,19 @@
 import { Ionicons } from "@expo/vector-icons";
 import * as Clipboard from "expo-clipboard";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { KeyboardAvoidingView, Linking, PermissionsAndroid, Platform, Pressable, ScrollView, StyleSheet, Switch, Text, TextInput, View } from "react-native";
 import QRCode from "react-native-qrcode-svg";
 
 import { Eyebrow, Panel, PrimaryButton, Screen, ScreenTitle, Toast } from "@/components/vox/ui";
 import { FieldTopBar, InfoModal } from "@/components/vox/field-chrome";
 import { Vox } from "@/constants/vox-theme";
+import { hasAvailableWebRtcTransport, NETWORK_MODES, parseSharedChannelConfig, requiresEncryption, requiresWebRtc, serializeSharedChannelConfig, type NetworkMode } from "@/lib/network-mode";
 import { generateCommonKey, getCommonKeyByteLength, MIN_COMMON_KEY_BYTES } from "@/lib/radio-key";
 import { isValidMulticastAddress, useRadio } from "@/lib/radio-context";
 import { getNativeRadio } from "@/lib/vox-radio";
 import type { LocalHotspot } from "@/modules/vox-radio/src/VoxRadio.types";
 
-const CONFIG_FORMAT = "andirinvox-channel-config";
 const MAX_QR_CHARS = 1800;
-
-type SharedConfig = {
-  format: typeof CONFIG_FORMAT;
-  version: 1;
-  group: string;
-  port: number;
-  channel: number;
-  secret: string;
-  encryptionEnabled: boolean;
-};
 
 function Field({ label, value, onChangeText, placeholder, keyboardType, secureTextEntry, autoCapitalize = "none", editable = true, right }: {
   label: string;
@@ -50,7 +40,7 @@ function Field({ label, value, onChangeText, placeholder, keyboardType, secureTe
 export default function SettingsScreen() {
   const radio = useRadio();
   const { settings, channelSecret } = radio;
-  const formKey = JSON.stringify([settings.alias, settings.stationId, settings.group, settings.port, settings.channel, settings.encryptionEnabled, channelSecret]);
+  const formKey = JSON.stringify([settings.alias, settings.stationId, settings.group, settings.port, settings.channel, settings.encryptionEnabled, settings.networkMode, channelSecret]);
   return <SettingsForm key={formKey} radio={radio} />;
 }
 
@@ -61,8 +51,10 @@ function SettingsForm({ radio }: { radio: ReturnType<typeof useRadio> }) {
   const [group, setGroup] = useState(settings.group);
   const [port, setPort] = useState(String(settings.port));
   const [channel, setChannel] = useState(settings.channel);
+  const [networkMode, setNetworkMode] = useState<NetworkMode>(settings.networkMode);
   const [secret, setSecret] = useState(channelSecret);
   const [encryptionEnabled, setEncryptionEnabled] = useState(settings.encryptionEnabled);
+  const lanEncryptionPreference = useRef(settings.networkMode === "LAN" ? settings.encryptionEnabled : false);
   const [showSecret, setShowSecret] = useState(false);
   const [saving, setSaving] = useState(false);
   const [hotspotStarting, setHotspotStarting] = useState(false);
@@ -131,21 +123,27 @@ function SettingsForm({ radio }: { radio: ReturnType<typeof useRadio> }) {
         : `${secretByteLength} bayt yeterli; bu telefona kaydetmeniz gerekiyor.`;
   const groupValid = isValidMulticastAddress(group);
   const portNumber = Number(port);
-  const shareCode = useMemo(() => JSON.stringify({
-    format: CONFIG_FORMAT,
-    version: 1,
+  const webRtcAvailable = hasAvailableWebRtcTransport(getNativeRadio());
+  const shareCode = useMemo(() => serializeSharedChannelConfig({
     group,
     port: portNumber,
     channel,
     secret,
     encryptionEnabled,
-  } satisfies SharedConfig), [group, portNumber, channel, secret, encryptionEnabled]);
+    networkMode,
+  }), [group, portNumber, channel, secret, encryptionEnabled, networkMode]);
+
+  const handleNetworkModeChange = (nextMode: NetworkMode) => {
+    if (networkMode === "LAN" && nextMode !== "LAN") lanEncryptionPreference.current = encryptionEnabled;
+    setNetworkMode(nextMode);
+    setEncryptionEnabled(requiresEncryption(nextMode) || (nextMode === "LAN" && lanEncryptionPreference.current));
+  };
 
   const handleSave = async () => {
     if (connected) { showToast("Önce oturumu kapatın."); return; }
     setSaving(true);
     try {
-      await saveSettings({ alias, stationId, group, port: portNumber, channel, encryptionEnabled }, secret);
+      await saveSettings({ alias, stationId, group, port: portNumber, channel, encryptionEnabled, networkMode }, secret);
     } finally { setSaving(false); }
   };
 
@@ -170,21 +168,14 @@ function SettingsForm({ radio }: { radio: ReturnType<typeof useRadio> }) {
   const handleImport = () => {
     if (connected) { showToast("Önce oturumu kapatın."); return; }
     try {
-      const parsed: unknown = JSON.parse(importText);
-      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("JSON nesnesi bekleniyor.");
-      const value = parsed as Partial<SharedConfig>;
-      if (value.format !== CONFIG_FORMAT || value.version !== 1) throw new Error("Andırın VOX yapılandırma kodu değil.");
-      if (typeof value.group !== "string" || !isValidMulticastAddress(value.group)) throw new Error("Multicast grubu geçersiz.");
-      if (typeof value.port !== "number" || !Number.isInteger(value.port) || value.port < 1024 || value.port > 65535) throw new Error("Port 1024–65535 olmalı.");
-      if (typeof value.channel !== "number" || ![1, 2, 3, 4, 5, 6, 7, 8].includes(value.channel)) throw new Error("Kanal 1–8 olmalı.");
-      if (typeof value.secret !== "string" || (value.secret.trim().length > 0 && getCommonKeyByteLength(value.secret) < MIN_COMMON_KEY_BYTES)) throw new Error(`Anahtar boş veya en az ${MIN_COMMON_KEY_BYTES} UTF-8 bayt olmalı.`);
-      if (typeof value.encryptionEnabled !== "boolean") throw new Error("Şifreleme seçeneği eksik veya geçersiz.");
-
+      const value = parseSharedChannelConfig(importText);
       setGroup(value.group);
       setPort(String(value.port));
       setChannel(value.channel);
       setSecret(value.secret);
       setEncryptionEnabled(value.encryptionEnabled);
+      setNetworkMode(value.networkMode);
+      if (value.networkMode === "LAN") lanEncryptionPreference.current = value.encryptionEnabled;
       setImportText("");
       setShowQR(false);
       showToast("Kod yüklendi. Bağlantı başlamadı; kaydedin.");
@@ -235,7 +226,12 @@ function SettingsForm({ radio }: { radio: ReturnType<typeof useRadio> }) {
           </Panel>
 
           <Panel style={styles.panel}>
-            <View style={styles.panelHeader}><View><Eyebrow>AĞ</Eyebrow><Text style={styles.panelTitle}>LAN / UDP multicast</Text></View><Ionicons name="git-network-outline" size={22} color={Vox.cyan} /></View>
+            <View style={styles.panelHeader}><View><Eyebrow>AĞ</Eyebrow><Text style={styles.panelTitle}>Bağlantı modu</Text></View><Ionicons name="git-network-outline" size={22} color={Vox.cyan} /></View>
+            <View accessibilityRole="radiogroup" accessibilityLabel="Ağ modu" style={styles.networkModeRow}>
+              {NETWORK_MODES.map((mode) => <Pressable key={mode} accessibilityRole="radio" accessibilityState={{ selected: networkMode === mode, disabled: locked }} disabled={locked} onPress={() => handleNetworkModeChange(mode)} style={[styles.networkModeButton, networkMode === mode && styles.networkModeButtonSelected, locked && styles.disabled]}><Text style={[styles.networkModeText, networkMode === mode && styles.networkModeTextSelected]}>{mode}</Text></Pressable>)}
+            </View>
+            <Text style={styles.helper}>{networkMode === "LAN" ? "Aynı yerel Wi‑Fi veya hotspot üzerinden UDP multicast." : networkMode === "WAN" ? "İnternet üzerinden iletişim için WebRTC native taşıması gerekir." : "Yerel LAN ve internet arasında geçiş için native WebRTC taşıması gerekir."}</Text>
+            {networkMode === "LAN" ? <>
             <View style={styles.networkGuide}>
               <Text style={styles.networkGuideTitle}>Wi‑Fi veya telefon erişim noktası</Text>
               <Text style={styles.helper}>İki telefonu aynı yerel Wi‑Fi ağına bağlayın ya da bir telefonda erişim noktası açıp diğerini bağlayın. Uygulama UDP multicast kullanır; misafir ağı, istemci yalıtımı veya bazı hotspot cihazları eşler arası trafiği engelleyebilir.</Text>
@@ -273,6 +269,11 @@ function SettingsForm({ radio }: { radio: ReturnType<typeof useRadio> }) {
             <Field label="MULTICAST GRUBU" value={group} onChangeText={setGroup} placeholder="239.255.42.1" editable={!locked} />
             {!groupValid ? <Text style={styles.validation}>224.0.0.0–239.255.255.255 aralığı gerekli.</Text> : null}
             <Field label="UDP PORTU" value={port} onChangeText={(value) => setPort(value.replace(/[^0-9]/g, "").slice(0, 5))} placeholder="42190" keyboardType="numeric" editable={!locked} />
+            </> : <View style={[styles.networkGuide, styles.transportUnavailable]}>
+              <Ionicons name="information-circle-outline" size={17} color={Vox.amber} />
+              <Text style={styles.transportUnavailableTitle}>{webRtcAvailable ? "Native WebRTC backend bildirildi" : "WebRTC taşıması kullanılamıyor"}</Text>
+              <Text style={styles.helper}>{webRtcAvailable ? "Bağlantı yalnızca destekli native oturum başlatma API'siyle kurulur." : "Bu uygulama derlemesi native WebRTC backend taşımasının hazır olduğunu bildirmiyor. WAN/HYBRID oturumu başlatılmaz; demo veya sahte bağlantı kullanılmaz."}</Text>
+            </View>}
             <View style={styles.fieldWrap}>
               <Text style={styles.fieldLabel}>KANAL</Text>
               <View style={styles.channels}>{[1, 2, 3, 4, 5, 6, 7, 8].map((item) => <Pressable key={item} disabled={locked} onPress={() => setChannel(item)} style={[styles.channelChip, channel === item && styles.channelChipSelected, locked && styles.disabled]}><Text style={[styles.channelChipText, channel === item && styles.channelChipTextSelected]}>{String(item).padStart(2, "0")}</Text></Pressable>)}</View>
@@ -292,17 +293,17 @@ function SettingsForm({ radio }: { radio: ReturnType<typeof useRadio> }) {
             <CompactButton label="Güvenli 32 baytlık anahtar üret" icon="key-outline" onPress={handleGenerateCommonKey} disabled={locked} />
             <Text style={styles.helper}>Üretilen 64 hex karakter, 32 rastgele baytın metin gösterimidir (256 bit). İki telefona da aynı metni aktarın.</Text>
             <View style={styles.switchRow}>
-              <View style={{ flex: 1 }}><Text style={styles.switchTitle}>AES-GCM şifreleme</Text><Text style={styles.switchSub}>{encryptionEnabled ? "Açık · tüm eşlerde gerekli" : "Kapalı · isteğe bağlı"}</Text></View>
-              <Switch value={encryptionEnabled} onValueChange={setEncryptionEnabled} disabled={locked} trackColor={{ false: Vox.border, true: `${Vox.cyan}88` }} thumbColor={encryptionEnabled ? Vox.cyan : Vox.muted} />
+              <View style={{ flex: 1 }}><Text style={styles.switchTitle}>AES-GCM şifreleme</Text><Text style={styles.switchSub}>{requiresEncryption(networkMode) ? "WAN/HYBRID için zorunlu" : encryptionEnabled ? "Açık · tüm eşlerde gerekli" : "Kapalı · isteğe bağlı"}</Text></View>
+              <Switch value={encryptionEnabled} onValueChange={(enabled) => { setEncryptionEnabled(enabled); if (networkMode === "LAN") lanEncryptionPreference.current = enabled; }} disabled={locked || requiresEncryption(networkMode)} trackColor={{ false: Vox.border, true: `${Vox.cyan}88` }} thumbColor={encryptionEnabled ? Vox.cyan : Vox.muted} />
               <Pressable accessibilityRole="button" accessibilityLabel="Şifreleme hakkında bilgi" onPress={() => setInfoOpen(true)} style={styles.infoButton}><Ionicons name="information-circle-outline" size={20} color={Vox.muted} /></Pressable>
             </View>
-            <Text style={styles.helper}>32 ASCII karakter en az 32 bayttır. HMAC paket kaynağını/bütünlüğünü doğrular; içeriği şifrelemez. Gizlilik için tüm eşlerde AES-GCM yöntemini açın.</Text>
+            <Text style={styles.helper}>{requiresEncryption(networkMode) ? "WAN/HYBRID bağlantısı AES-GCM kapalıyken kaydedilemez veya başlatılamaz." : "32 ASCII karakter en az 32 bayttır. HMAC paket kaynağını/bütünlüğünü doğrular; içeriği şifrelemez. Gizlilik için tüm eşlerde AES-GCM yöntemini açın."}</Text>
             <Text style={styles.helper}>Anahtar bu Android telefonda güvenli depoda saklanır; diğer telefona ayrıca aktarılıp orada kaydedilmelidir.</Text>
           </Panel>
 
           <Panel style={styles.panel}>
             <View style={styles.panelHeader}><View><Eyebrow>PAYLAŞIM</Eyebrow><Text style={styles.panelTitle}>Kanal yapılandırması</Text></View><Ionicons name="qr-code-outline" size={22} color={Vox.cyan} /></View>
-            <Text style={styles.helper}>Bir telefonda ayarları kaydedin, kodu özel/güvenli yoldan paylaşın; diğer telefonda yapıştırıp yükleyin ve orada da kaydedin. Kod grup, port, kanal, gizli anahtar ve şifreleme kipini içerir.</Text>
+            <Text style={styles.helper}>Bir telefonda ayarları kaydedin, kodu özel/güvenli yoldan paylaşın; diğer telefonda yapıştırıp yükleyin ve orada da kaydedin. Kod ağ modunu, grup, port, kanal, gizli anahtar ve şifreleme kipini içerir (v2; v1 kodları LAN olarak içe aktarılır).</Text>
             <View style={styles.actionRow}>
               <CompactButton label="QR göster" icon="qr-code-outline" onPress={() => setShowQR((shown) => !shown)} />
               <CompactButton label="Kodu kopyala" icon="copy-outline" onPress={() => void handleCopy()} />
@@ -318,12 +319,12 @@ function SettingsForm({ radio }: { radio: ReturnType<typeof useRadio> }) {
           <PrimaryButton title={saving ? "KAYDEDİLİYOR…" : "AYARLARI GÜVENLİ KAYDET"} onPress={() => void handleSave()} icon="save-outline" loading={saving} disabled={locked} />
           <Pressable accessibilityRole="button" onPress={() => void (connected ? disconnect() : connect())} style={[styles.sessionButton, connected && styles.sessionButtonOn]}>
             <Ionicons name={connected ? "power" : "radio-outline"} size={17} color={connected ? Vox.coral : Vox.cyan} />
-            <Text style={[styles.sessionButtonText, connected && { color: Vox.coral }]}>{connected ? "OTURUMU KAPAT" : nativeAvailable ? "RADYO OTURUMUNU BAŞLAT" : "ÖNİZLEMEYİ BAŞLAT"}</Text>
+            <Text style={[styles.sessionButtonText, connected && { color: Vox.coral }]}>{connected ? "OTURUMU KAPAT" : requiresWebRtc(networkMode) && !webRtcAvailable ? "WEBRTC TAŞIMASI GEREKLİ" : nativeAvailable ? "RADYO OTURUMUNU BAŞLAT" : networkMode === "LAN" ? "ÖNİZLEMEYİ BAŞLAT" : "WAN OTURUMU BAŞLAT"}</Text>
           </Pressable>
           <Text style={styles.buildFoot}>Andırın VOX · prototip. Saha doğrulaması olmadan kritik iletişimde kullanmayın.</Text>
         </ScrollView>
       </KeyboardAvoidingView>
-      <InfoModal visible={infoOpen} title="AES-GCM şifreleme" items={["Bu özellik isteğe bağlıdır; bütün eşler aynı anda etkinleştirmelidir.", "Şifreleme kipleri uyuşmazsa istasyonlar haberleşemez.", "Kimliği doğrulanmış AES-GCM ve HMAC kullanılır.", "QR/kod içindeki anahtarı gören veya tarayan herkes okuyabilir."]} onClose={() => setInfoOpen(false)} />
+      <InfoModal visible={infoOpen} title="AES-GCM şifreleme" items={[requiresEncryption(networkMode) ? "WAN/HYBRID için AES-GCM zorunludur ve kapatılamaz." : "LAN modunda AES-GCM isteğe bağlıdır; bütün eşler aynı anda etkinleştirmelidir.", "Şifreleme kipleri uyuşmazsa istasyonlar haberleşemez.", "Kimliği doğrulanmış AES-GCM ve HMAC kullanılır.", "QR/kod içindeki anahtarı gören veya tarayan herkes okuyabilir."]} onClose={() => setInfoOpen(false)} />
       <Toast message={toast} onDismiss={dismissToast} />
     </Screen>
   );
@@ -346,7 +347,14 @@ const styles = StyleSheet.create({
   runtimeSub: { color: Vox.muted, fontSize: 10, lineHeight: 14, marginTop: 2 },
   runtimeTag: { color: Vox.cyan, fontSize: 8, fontWeight: "900", letterSpacing: 0.8 },
   panel: { gap: 11 },
+  networkModeRow: { flexDirection: "row", gap: 7 },
+  networkModeButton: { flex: 1, minHeight: 40, alignItems: "center", justifyContent: "center", borderWidth: 1, borderColor: Vox.border, borderRadius: 10, backgroundColor: Vox.background },
+  networkModeButtonSelected: { borderColor: Vox.cyan, backgroundColor: `${Vox.cyan}18` },
+  networkModeText: { color: Vox.muted, fontSize: 10, fontWeight: "900", letterSpacing: 0.5 },
+  networkModeTextSelected: { color: Vox.cyan },
   networkGuide: { gap: 8, padding: 10, borderRadius: 12, borderWidth: 1, borderColor: `${Vox.cyan}44`, backgroundColor: `${Vox.cyan}08` },
+  transportUnavailable: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", borderColor: `${Vox.amber}55`, backgroundColor: `${Vox.amber}08` },
+  transportUnavailableTitle: { color: Vox.amber, fontSize: 11, fontWeight: "900" },
   networkGuideTitle: { color: Vox.text, fontSize: 12, fontWeight: "800" },
   networkActionRow: { flexDirection: "row", gap: 8 },
   networkAction: { flex: 1, minHeight: 42, flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 6, paddingHorizontal: 7, borderRadius: 10, borderWidth: 1, borderColor: Vox.border, backgroundColor: Vox.background },

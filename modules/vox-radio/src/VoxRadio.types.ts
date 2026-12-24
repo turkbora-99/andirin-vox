@@ -1,5 +1,6 @@
 export type WifiStatus = { wifiConnected: boolean; hotspotActive: boolean; localNetworkAvailable: boolean };
 export type LocalHotspot = { active: boolean; ssid?: string | null; passphrase?: string | null; error?: string };
+export type VoxRadioTransportCapabilities = { webRtc: boolean };
 
 export type VoxRadioStatus = {
   state: "IDLE" | "TRANSMITTING" | "RECEIVING" | "CHANNEL_BUSY" | "CONNECTING" | "ERROR" | "WARNING";
@@ -40,7 +41,7 @@ export type VoxRadioEvents = {
   onLiveLocation: (event: VoxRadioLocation) => void;
   onLocalLiveLocation: (event: VoxRadioLocation) => void;
   onLocationSharingStatus: (event: LocationSharingStatus) => void;
-  onAudioLevel: (event: { dbfs: number; aec: boolean; ns: boolean; agc: boolean; codec: "PCM16"; bitrateKbps: number }) => void;
+  onAudioLevel: (event: { dbfs: number; aec: boolean; ns: boolean; agc: boolean; codec: "PCM16" | "Opus"; bitrateKbps: number }) => void;
   onStations: (event: { stations: Array<{ senderId: string; lastSeenMs: number; rttMs: number | null }> }) => void;
   onHotspotStatus: (event: LocalHotspot) => void;
   onWifiStatus: (event: WifiStatus) => void;

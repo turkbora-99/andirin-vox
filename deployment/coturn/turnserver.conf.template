@@ -1,0 +1,20 @@
+listening-port=3478
+external-ip=@@TURN_EXTERNAL_IP@@
+min-port=49160
+max-port=49200
+realm=@@TURN_REALM@@
+use-auth-secret
+static-auth-secret=@@TURN_SHARED_SECRET@@
+fingerprint
+no-cli
+no-multicast-peers
+no-loopback-peers
+stale-nonce=600
+
+# Abuse and resource guardrails; size these for your relay capacity and monitor usage.
+# Concurrent allocations: 100 globally and at most 2 per REST username (peer-specific).
+total-quota=100
+user-quota=2
+# Bytes/sec per session and server-wide combined capacity; input/output are limited separately.
+max-bps=128000
+bps-capacity=512000

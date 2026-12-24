@@ -11,11 +11,13 @@ import expo.modules.voxradio.ptt.PttForegroundService
 import expo.modules.kotlin.Promise
 import expo.modules.kotlin.modules.Module
 import expo.modules.kotlin.modules.ModuleDefinition
+import expo.modules.voxradio.network.WanWebRtcTransport
 
 class VoxRadioModule : Module() {
   private val eventListener: (String, Map<String, Any?>) -> Unit = { name, payload -> sendEvent(name, payload) }
   private var connectivityManager: ConnectivityManager? = null
   private var wifiCallback: ConnectivityManager.NetworkCallback? = null
+  private var webRtcAvailable = false
 
   override fun definition() = ModuleDefinition {
     Name("VoxRadio")
@@ -26,6 +28,7 @@ class VoxRadioModule : Module() {
       val context = appContext.reactContext
       val manager = context?.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
       connectivityManager = manager
+      webRtcAvailable = context?.let { WanWebRtcTransport.isSupported(it) } == true
       if (manager != null) {
         val callback = object : ConnectivityManager.NetworkCallback() {
           override fun onAvailable(network: Network) = emitWifiStatus()
@@ -41,6 +44,7 @@ class VoxRadioModule : Module() {
       wifiCallback?.let { callback -> try { connectivityManager?.unregisterNetworkCallback(callback) } catch (_: Exception) { } }
       wifiCallback = null
       connectivityManager = null
+      webRtcAvailable = false
       RadioEventHub.remove(eventListener)
     }
 
@@ -77,6 +81,37 @@ class VoxRadioModule : Module() {
         putExtra(PttForegroundService.EXTRA_SENDER_ID, normalizedSenderId)
         putExtra(PttForegroundService.EXTRA_SENDER_NAME, senderName)
         putExtra(PttForegroundService.EXTRA_ENCRYPTION, encryptionEnabled)
+        putExtra(PttForegroundService.EXTRA_NETWORK_MODE, "LAN")
+      }
+      ContextCompat.startForegroundService(context, intent)
+      true
+    }
+
+    Function("getTransportCapabilities") { mapOf("webRtc" to webRtcAvailable) }
+    AsyncFunction("startWebRtcSession") { group: String, port: Int, channel: Int, secret: String, senderId: String, senderName: String, encryptionEnabled: Boolean, networkMode: String, apiBaseUrl: String ->
+      require(networkMode == "WAN" || networkMode == "HYBRID") { "WebRTC session requires WAN or HYBRID network mode" }
+      if (networkMode == "WAN") require(webRtcAvailable) { "WAN WebRTC runtime could not be initialized on this device" }
+      require(encryptionEnabled) { "AES-GCM encryption is mandatory for WAN and HYBRID" }
+      require(channel in 1..15) { "Channel must be 1..15" }
+      require(port in 1024..65535) { "Port must be 1024..65535" }
+      val octets = group.split(".").map { it.toIntOrNull() }
+      require(octets.size == 4 && octets.all { it != null && it in 0..255 } && octets[0]!! in 224..239) { "Group must be an IPv4 multicast address" }
+      require(secret.toByteArray(Charsets.UTF_8).size >= 32) { "Channel key must contain at least 32 UTF-8 bytes" }
+      val normalizedSenderId = senderId.trim()
+      require(normalizedSenderId.isNotEmpty() && normalizedSenderId.toByteArray(Charsets.UTF_8).size in 1..32) { "Station ID must contain 1..32 UTF-8 bytes" }
+      val context = appContext.reactContext ?: throw IllegalStateException("Android context is unavailable")
+      if (networkMode == "WAN") WanWebRtcTransport.validateApiBaseUrl(apiBaseUrl, context)
+      val intent = Intent(context, PttForegroundService::class.java).apply {
+        action = PttForegroundService.ACTION_START
+        putExtra(PttForegroundService.EXTRA_GROUP, group)
+        putExtra(PttForegroundService.EXTRA_PORT, port)
+        putExtra(PttForegroundService.EXTRA_CHANNEL, channel)
+        putExtra(PttForegroundService.EXTRA_SECRET, secret)
+        putExtra(PttForegroundService.EXTRA_SENDER_ID, normalizedSenderId)
+        putExtra(PttForegroundService.EXTRA_SENDER_NAME, senderName)
+        putExtra(PttForegroundService.EXTRA_ENCRYPTION, encryptionEnabled)
+        putExtra(PttForegroundService.EXTRA_NETWORK_MODE, networkMode)
+        putExtra(PttForegroundService.EXTRA_API_BASE_URL, apiBaseUrl)
       }
       ContextCompat.startForegroundService(context, intent)
       true

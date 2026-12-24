@@ -17,6 +17,8 @@ pnpm exec expo install --check
 
 `pnpm db:push` yerel PTT geliştirmesi için gerekli değildir. Web önizlemesi arayüz/demo davranışını gösterir; gerçek UDP, mikrofon veya Android servis davranışını kanıtlamaz.
 
+İsteğe bağlı WAN/WebRTC sinyalleme ve kendi Coturn sunucusunu dağıtma adımları için [Dağıtım kılavuzu](deployment/README.md) dosyasına bakın.
+
 ## Kanal ve güvenlik
 
 Ayarlar'da istasyon kimliği, multicast adresi (`239.255.42.1`), port (`42190`), kanal ve ortak anahtar ayarlanır. Anahtar en az 32 UTF‑8 bayt olmalıdır. Android'de SecureStore üzerinden saklanır. QR ve kopyalama kodu anahtarı açıkça içerir; kodu yalnız güvenilir istasyonlarla paylaşın.

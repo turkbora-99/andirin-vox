@@ -6,15 +6,32 @@ import { registerOAuthRoutes } from "./oauth";
 import { registerStorageProxy } from "./storageProxy";
 import { appRouter } from "../routers";
 import { createContext } from "./context";
-import { createCorsMiddleware } from "./cors";
+import { createCorsMiddleware, trustedExpoWebOrigins } from "./cors";
 import { clearLegacySessionCookie } from "./cookies";
+import {
+  attachWanSignaling,
+  registerWanTurnCredentialsRoute,
+  WanRoomRegistry,
+} from "./wanSignaling";
 
 async function startServer() {
   const app = express();
   const server = createServer(app);
 
-  app.use(createCorsMiddleware());
+  const allowedWanOrigins = (process.env.ALLOWED_ORIGINS ?? "")
+    .split(",")
+    .map((origin) => origin.trim())
+    .filter(Boolean);
+  const wanOptions = { allowedOrigins: allowedWanOrigins };
+  const wanRoomRegistry = new WanRoomRegistry();
+  app.use(
+    createCorsMiddleware(
+      new Set([...trustedExpoWebOrigins(), ...allowedWanOrigins]),
+    ),
+  );
   app.use(clearLegacySessionCookie());
+
+  registerWanTurnCredentialsRoute(app, wanRoomRegistry, wanOptions);
 
   app.use(express.json({ limit: "50mb" }));
   app.use(express.urlencoded({ limit: "50mb", extended: true }));
@@ -33,6 +50,13 @@ async function startServer() {
       createContext,
     }),
   );
+
+  const closeWanSignaling = attachWanSignaling(
+    server,
+    wanRoomRegistry,
+    wanOptions,
+  );
+  server.once("close", closeWanSignaling);
 
   const port = parseInt(process.env.PORT || "3000");
   server.listen(port, () => {

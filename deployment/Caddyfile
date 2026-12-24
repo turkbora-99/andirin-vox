@@ -1,0 +1,11 @@
+{$DOMAIN} {
+	encode zstd gzip
+
+	@wan_signaling path /api/wan-signaling
+	reverse_proxy @wan_signaling backend:3000 {
+		header_up X-Real-IP {remote_host}
+	}
+	reverse_proxy backend:3000 {
+		header_up X-Real-IP {remote_host}
+	}
+}
