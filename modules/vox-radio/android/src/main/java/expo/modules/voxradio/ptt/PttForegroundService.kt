@@ -652,8 +652,9 @@ class PttForegroundService : Service() {
         when (networkMode) {
           "LAN" -> jitter.offer(packet.sequence, packet.payload)
           "WAN" -> encodedJitter.offer(packet.sequence, packet.payload)
-          else -> HybridAudioPayload.pack(source == PacketTransport.WAN, packet.payload)?.let { tagged ->
-            encodedJitter.offer(packet.sequence, tagged)
+          else -> {
+            val taggedPayload: ByteArray? = HybridAudioPayload.pack(source == PacketTransport.WAN, packet.payload)
+            if (taggedPayload != null) encodedJitter.offer(packet.sequence, taggedPayload)
           }
         }
       }
