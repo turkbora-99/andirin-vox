@@ -4,14 +4,14 @@ import * as Haptics from "expo-haptics";
 import * as Location from "expo-location";
 import * as SecureStore from "expo-secure-store";
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type PropsWithChildren } from "react";
-import { Linking, PermissionsAndroid, Platform } from "react-native";
+import { AppState, Linking, PermissionsAndroid, Platform } from "react-native";
 import { utf8ToBytes } from "@noble/hashes/utils";
 
 import { getApiBaseUrl } from "@/constants/oauth";
 import { getNativeRadio } from "@/lib/vox-radio";
 import { retainActiveLiveLocations, retainFreshActiveLiveLocations, type LivePeerLocation } from "@/lib/live-location";
 import { hasValidCommonKey, MIN_COMMON_KEY_BYTES } from "@/lib/radio-key";
-import { hasAvailableWebRtcTransport, normalizeNetworkMode, requiresEncryption, requiresWebRtc, requiresWebRtcAvailability, type NetworkMode } from "@/lib/network-mode";
+import { hasAvailableWanRelayTransport, normalizeNetworkMode, requiresEncryption, requiresWanRelay, requiresWanRelayAvailability, type NetworkMode } from "@/lib/network-mode";
 import { PttStateMachine, type PttState } from "@/src/ptt/state-machine";
 import type { VoxRadioLocation, VoxRadioMessage, WifiStatus } from "@/modules/vox-radio/src/VoxRadio.types";
 
@@ -29,7 +29,7 @@ const DEFAULT_GROUP = "239.255.42.1";
 const DEFAULT_PORT = 42190;
 const CHANNELS = [1, 2, 3, 4, 5, 6, 7, 8] as const;
 const makeStationId = () => `AV-${Math.random().toString(36).slice(2, 7).toUpperCase()}`;
-const DEFAULTS: RadioSettings = { alias: "Andırın İstasyonu", stationId: makeStationId(), group: DEFAULT_GROUP, port: DEFAULT_PORT, channel: 1, encryptionEnabled: false, networkMode: "LAN" };
+const DEFAULTS: RadioSettings = { alias: "Andırın İstasyonu", stationId: makeStationId(), group: DEFAULT_GROUP, port: DEFAULT_PORT, channel: 1, encryptionEnabled: true, networkMode: "WAN" };
 
 function validPttState(value: string): value is PttState {
   return value === "IDLE" || value === "TRANSMITTING" || value === "RECEIVING" || value === "CHANNEL_BUSY";
@@ -64,6 +64,7 @@ type RadioContextValue = {
   connectionMode: ConnectionMode;
   connected: boolean;
   localReady: boolean;
+  connectionDetail: string;
   nativeAvailable: boolean;
   pttState: PttState;
   currentSpeaker: string | null;
@@ -104,6 +105,7 @@ export function RadioProvider({ children }: PropsWithChildren) {
   const [connectionMode, setConnectionMode] = useState<ConnectionMode>("disconnected");
   const [connected, setConnected] = useState(false);
   const [localReady, setLocalReady] = useState(false);
+  const [connectionDetail, setConnectionDetail] = useState("");
   const [pttState, setPttState] = useState<PttState>("IDLE");
   const [currentSpeaker, setCurrentSpeaker] = useState<string | null>(null);
   const [lastSpeaker, setLastSpeaker] = useState<string | null>(null);
@@ -165,10 +167,16 @@ export function RadioProvider({ children }: PropsWithChildren) {
 
   useEffect(() => {
     if (!native) return;
-    const initialWifiTimer = setTimeout(() => {
-      try { setWifiStatus(native.getWifiStatus()); } catch { setWifiStatus(null); }
-    }, 0);
+    const refreshNetworkStatus = () => {
+      try { setWifiStatus(native.getNetworkStatus()); } catch { setWifiStatus(null); }
+    };
+    const initialWifiTimer = setTimeout(refreshNetworkStatus, 0);
+    const networkPoll = setInterval(refreshNetworkStatus, 15_000);
+    const appStateSub = AppState.addEventListener("change", (state) => {
+      if (state === "active") refreshNetworkStatus();
+    });
     const statusSub = native.addListener("onStatus", (event) => {
+      setConnectionDetail(event.detail);
       if (validPttState(event.state)) setPttState(event.state);
       setCurrentSpeaker(event.connected ? event.speakerName ?? event.speakerId ?? null : null);
       if (event.connected && event.speakerId) {
@@ -191,6 +199,7 @@ export function RadioProvider({ children }: PropsWithChildren) {
         setCurrentSpeaker(null);
         setTxStartedAt(null);
         if (!event.connected) {
+          setConnectionDetail("Oturum kapalı");
           setStations([]);
           setLiveLocations({});
           setLocationSharing(false);
@@ -231,9 +240,11 @@ export function RadioProvider({ children }: PropsWithChildren) {
       setStations(event.stations);
       setLiveLocations((current) => retainActiveLiveLocations(current, event.stations.map((station) => station.senderId)));
     });
-    const wifiSub = native.addListener("onWifiStatus", (event) => setWifiStatus(event));
+    const wifiSub = native.addListener("onNetworkStatus", (event) => setWifiStatus(event));
     return () => {
       clearTimeout(initialWifiTimer);
+      clearInterval(networkPoll);
+      appStateSub.remove();
       statusSub.remove(); messageSub.remove(); locationSub.remove(); liveLocationSub.remove();
       localLiveLocationSub.remove(); locationSharingSub.remove(); audioSub.remove(); stationsSub.remove(); wifiSub.remove();
     };
@@ -274,19 +285,20 @@ export function RadioProvider({ children }: PropsWithChildren) {
       showToast("WAN ve HYBRID modlarında AES-GCM şifreleme zorunludur. Ayarlar'ı kaydedip yeniden deneyin.");
       return;
     }
-    if (requiresWebRtcAvailability(settings.networkMode) && !hasAvailableWebRtcTransport(native)) {
-      showToast("WAN bağlantısı başlatılamadı: bu native derlemede WebRTC ağ taşıması kullanılamıyor.");
+    if (requiresWanRelayAvailability(settings.networkMode) && !hasAvailableWanRelayTransport(native)) {
+      showToast("WAN başlatılamadı: bu native derlemede internet rölesi kullanılamıyor.");
       return;
     }
-    const apiBaseUrl = requiresWebRtc(settings.networkMode) ? getApiBaseUrl().trim() : "";
-    if (requiresWebRtcAvailability(settings.networkMode) && !apiBaseUrl) {
-      showToast("WAN başlatılamadı: API sunucu adresi yapılandırılmamış.");
+    const apiBaseUrl = requiresWanRelay(settings.networkMode) ? getApiBaseUrl().trim() : "";
+    if (requiresWanRelayAvailability(settings.networkMode) && !apiBaseUrl) {
+      showToast("WAN başlatılamadı: internet servis adresi yapılandırılmamış.");
       return;
     }
     if (!native) {
       setConnectionMode("demo");
       setConnected(true);
       setLocalReady(false);
+      setConnectionDetail("Önizleme · gerçek ağ bağlantısı yok");
       setPttState("IDLE");
       showToast("Önizleme açık: bu ortam gerçek UDP veya ses yayınlamaz.");
       return;
@@ -314,20 +326,22 @@ export function RadioProvider({ children }: PropsWithChildren) {
       setConnectionMode("native");
       setConnected(true);
       setLocalReady(false);
+      setConnectionDetail(settings.networkMode === "LAN" ? "Yerel taşıma başlatılıyor" : "WAN internet rölesine bağlanıyor");
       setPttState("IDLE");
-      showToast("Yerel radyo servisi başlatılıyor…");
+      showToast(settings.networkMode === "LAN" ? "Yerel radyo servisi başlatılıyor…" : "İnternet rölesi başlatılıyor…");
       const sessionArguments = [settings.group, settings.port, settings.channel, channelSecret, settings.stationId, settings.alias, settings.encryptionEnabled] as const;
       const transportOptions = JSON.stringify({ networkMode: settings.networkMode, apiBaseUrl });
-      const canAttemptWebRtc = settings.networkMode === "WAN" || (settings.networkMode === "HYBRID" && typeof native.startWebRtcSession === "function");
-      const ok = canAttemptWebRtc
-        ? await native.startWebRtcSession!(...sessionArguments, transportOptions)
+      const canAttemptWanRelay = requiresWanRelay(settings.networkMode) && hasAvailableWanRelayTransport(native) && typeof native.startWanSession === "function";
+      const ok = canAttemptWanRelay
+        ? await native.startWanSession!(...sessionArguments, transportOptions)
         : await native.startSession(...sessionArguments);
       if (!ok) throw new Error("Native radio session declined");
-      if (settings.networkMode === "HYBRID" && !canAttemptWebRtc) showToast("Bu native sürümde WAN taşıması yok; LAN multicast ile devam ediliyor.");
+      if (settings.networkMode === "HYBRID" && !canAttemptWanRelay) showToast("Bu native sürümde WAN rölesi yok; yalnız LAN multicast ile devam ediliyor.");
     } catch (error) {
       setConnected(false);
       setLocalReady(false);
       setConnectionMode("disconnected");
+      setConnectionDetail("Oturum kapalı");
       showToast(error instanceof Error ? `Radyo başlatılamadı: ${error.message}` : "Radyo başlatılamadı.");
     }
   }, [channelSecret, connected, native, settings, showToast]);
@@ -338,6 +352,7 @@ export function RadioProvider({ children }: PropsWithChildren) {
     setConnected(false);
     setLocalReady(false);
     setConnectionMode("disconnected");
+    setConnectionDetail("Oturum kapalı");
     setPttState("IDLE");
     setCurrentSpeaker(null);
     setTxStartedAt(null);
@@ -351,7 +366,7 @@ export function RadioProvider({ children }: PropsWithChildren) {
 
   const beginTalk = useCallback(() => {
     if (!connected) { showToast("Önce radyo oturumuna bağlanın."); return; }
-    if (connectionMode === "native" && !localReady) { showToast("Radyo servisi henüz yerel ağa katılmadı."); return; }
+    if (connectionMode === "native" && !localReady) { showToast("Radyo internet rölesi/eş yolu henüz hazır değil."); return; }
     void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(() => undefined);
     if (connectionMode === "native" && native) {
       try { native.pressToTalk(); } catch { showToast("PTT başlatılamadı; kanal durumunu kontrol edin."); }
@@ -378,9 +393,9 @@ export function RadioProvider({ children }: PropsWithChildren) {
     if (text.length > 180) { showToast("Mesaj en fazla 180 karakter olabilir."); return false; }
     if (utf8ToBytes(text).length > 512) { showToast("Mesajın UTF-8 boyutu 512 baytı aşıyor; metni kısaltın."); return false; }
     if (!connected) { showToast("Mesaj göndermek için radyo oturumuna bağlanın."); return false; }
-    if (connectionMode === "native" && !localReady) { showToast("Radyo servisi yerel ağa katılana kadar mesaj gönderilemez."); return false; }
+    if (connectionMode === "native" && !localReady) { showToast("Radyo taşıması hazır olana kadar mesaj gönderilemez."); return false; }
     try {
-      if (connectionMode === "native" && native) native.sendText(text);
+      if (connectionMode === "native" && native && !native.sendText(text)) { showToast("Radyo taşıması hazır değil; mesaj gönderilmedi."); return false; }
       setMessages((list) => [{ id: newMessageId(), senderId: settings.stationId, senderName: settings.alias, text, timestampMs: Date.now(), local: true }, ...list].slice(0, 100));
       if (connectionMode === "demo") showToast("Demo mesajı yalnızca bu önizlemede tutuldu; ağa gönderilmedi.");
       return true;
@@ -392,7 +407,7 @@ export function RadioProvider({ children }: PropsWithChildren) {
 
   const shareCurrentLocation = useCallback(async () => {
     if (!connected) { showToast("Konum paylaşmak için önce radyo oturumuna bağlanın."); return null; }
-    if (connectionMode === "native" && !localReady) { showToast("Radyo servisi yerel ağa katılana kadar konum gönderilemez."); return null; }
+    if (connectionMode === "native" && !localReady) { showToast("Radyo taşıması hazır olana kadar konum gönderilemez."); return null; }
     try {
       const permission = await Location.requestForegroundPermissionsAsync();
       if (permission.status !== "granted") { showToast("Konum izni verilmedi; konum paylaşılmadı."); return null; }
@@ -405,7 +420,8 @@ export function RadioProvider({ children }: PropsWithChildren) {
         timestampMs: position.timestamp,
       };
       if (connectionMode === "native" && native) {
-        native.sendLocation(location.latitude, location.longitude, location.accuracyM ?? -1, location.altitudeM ?? Number.NaN);
+        const sent = native.sendLocation(location.latitude, location.longitude, location.accuracyM ?? -1, location.altitudeM ?? Number.NaN);
+        if (!sent) { showToast("Radyo taşıması hazır değil; konum gönderilmedi."); return null; }
       } else {
         setMessages((list) => [{ id: newMessageId(), senderId: settings.stationId, senderName: settings.alias, text: "Konum paylaştı", timestampMs: location.timestampMs, local: true, location }, ...list].slice(0, 100));
         showToast("Konum yalnızca bu önizlemeye eklendi; yerel ağa gönderilmedi.");
@@ -421,7 +437,7 @@ export function RadioProvider({ children }: PropsWithChildren) {
   const startLiveLocation = useCallback(async () => {
     if (locationSharing || locationSharingPending) return;
     if (!connected || connectionMode !== "native" || !localReady) {
-      showToast("Canlı konum için Android yerel radyo oturumunu açıp servisin hazır olmasını bekleyin.");
+      showToast("Canlı konum için Android radyo oturumunu açıp ağ/eş yolunun hazır olmasını bekleyin.");
       return;
     }
     if (Platform.OS !== "android" || !native) {
@@ -473,10 +489,10 @@ export function RadioProvider({ children }: PropsWithChildren) {
 
   const value = useMemo<RadioContextValue>(() => ({
     settings, setSettings, channelSecret, setChannelSecret, saveSettings,
-    connectionMode, connected, localReady, nativeAvailable, pttState, currentSpeaker, lastSpeaker, txStartedAt, unreadCount, stations, wifiStatus, liveLocations, locationSharing, locationSharingPending, audioTelemetry, messages, currentLocation,
+    connectionMode, connected, localReady, connectionDetail, nativeAvailable, pttState, currentSpeaker, lastSpeaker, txStartedAt, unreadCount, stations, wifiStatus, liveLocations, locationSharing, locationSharingPending, audioTelemetry, messages, currentLocation,
     toast, showToast, dismissToast, connect, disconnect, beginTalk, endTalk, sendText,
     shareCurrentLocation, startLiveLocation, stopLiveLocation, copyLocation, openLocation, markMessagesRead,
-  }), [settings, channelSecret, saveSettings, connectionMode, connected, localReady, nativeAvailable, pttState, currentSpeaker, lastSpeaker, txStartedAt, unreadCount, stations, wifiStatus, liveLocations, locationSharing, locationSharingPending, audioTelemetry, messages, currentLocation, toast, showToast, dismissToast, connect, disconnect, beginTalk, endTalk, sendText, shareCurrentLocation, startLiveLocation, stopLiveLocation, copyLocation, openLocation, markMessagesRead]);
+  }), [settings, channelSecret, saveSettings, connectionMode, connected, localReady, connectionDetail, nativeAvailable, pttState, currentSpeaker, lastSpeaker, txStartedAt, unreadCount, stations, wifiStatus, liveLocations, locationSharing, locationSharingPending, audioTelemetry, messages, currentLocation, toast, showToast, dismissToast, connect, disconnect, beginTalk, endTalk, sendText, shareCurrentLocation, startLiveLocation, stopLiveLocation, copyLocation, openLocation, markMessagesRead]);
 
   return <RadioContext.Provider value={value}>{children}</RadioContext.Provider>;
 }

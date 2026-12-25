@@ -47,8 +47,8 @@ export default function MessagesScreen() {
         infoTitle="Mesaj güvenliği"
         infoItems={[
           "HMAC, mesajın kaynağını doğrular ve paket bütünlüğünü denetler; içeriği gizlemez.",
-          "AES-GCM şifrelemesi isteğe bağlıdır ve Ayarlar’daki seçime bağlıdır.",
-          "Gerçek LAN mesajları için eş istasyonlarda aynı HMAC anahtarı ve kanal ayarları gerekir.",
+          "WAN/HYBRID modlarında AES-GCM zorunludur; LAN'da ayarlardan seçilir.",
+          "WAN'da aynı Wi‑Fi gerekmez; eş istasyonlarda aynı anahtar ve kanal ayarları gerekir.",
           "Önizleme (DEMO) mesajları başka cihazlara göndermez.",
         ]}
       />
@@ -77,7 +77,7 @@ export default function MessagesScreen() {
         </View>
       ) : null}
 
-      <ActiveStations stations={stations} connected={connected} localReady={localReady} connectionMode={connectionMode} wifiStatus={wifiStatus} compact />
+      <ActiveStations stations={stations} connected={connected} localReady={localReady} connectionMode={connectionMode} networkMode={settings.networkMode} wifiStatus={wifiStatus} compact />
 
       <View style={styles.templateSection}>
         <View style={styles.templateHeader}>

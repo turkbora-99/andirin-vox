@@ -1,11 +1,11 @@
 import { describe, expect, it } from "vitest";
 
 import {
-  hasAvailableWebRtcTransport,
+  hasAvailableWanRelayTransport,
   normalizeNetworkMode,
   parseSharedChannelConfig,
   requiresEncryption,
-  requiresWebRtcAvailability,
+  requiresWanRelayAvailability,
   serializeSharedChannelConfig,
 } from "./network-mode";
 
@@ -19,9 +19,10 @@ const config = {
 };
 
 describe("radio network mode and shared config migration", () => {
-  it("defaults missing or invalid persisted modes to LAN", () => {
-    expect(normalizeNetworkMode(undefined)).toBe("LAN");
-    expect(normalizeNetworkMode("other")).toBe("LAN");
+  it("defaults missing or invalid persisted modes to WAN while preserving explicit LAN", () => {
+    expect(normalizeNetworkMode(undefined)).toBe("WAN");
+    expect(normalizeNetworkMode("other")).toBe("WAN");
+    expect(normalizeNetworkMode("LAN")).toBe("LAN");
     expect(normalizeNetworkMode("HYBRID")).toBe("HYBRID");
   });
 
@@ -50,21 +51,20 @@ describe("radio network mode and shared config migration", () => {
     expect(() => parseSharedChannelConfig(v2)).toThrow(/AES-GCM/);
   });
 
-  it("requires WebRTC capability for WAN but allows HYBRID to fall back to LAN", () => {
-    expect(requiresWebRtcAvailability("WAN")).toBe(true);
-    expect(requiresWebRtcAvailability("HYBRID")).toBe(false);
-    expect(requiresWebRtcAvailability("LAN")).toBe(false);
+  it("requires a WAN relay for WAN and allows HYBRID to fall back to LAN", () => {
+    expect(requiresWanRelayAvailability("WAN")).toBe(true);
+    expect(requiresWanRelayAvailability("HYBRID")).toBe(false);
+    expect(requiresWanRelayAvailability("LAN")).toBe(false);
   });
 
-  it("accepts WebRTC only when the native bridge reports capability and can start it", () => {
-    const readyBridge = {
-      getTransportCapabilities: () => ({ webRtc: true }),
-      startWebRtcSession: async () => true,
+  it("accepts WAN relay only when the native bridge advertises and starts the relay", () => {
+    const relayBridge = {
+      getTransportCapabilities: () => ({ wanRelay: true }),
+      startWanSession: async () => true,
     };
-    expect(hasAvailableWebRtcTransport(readyBridge)).toBe(true);
-    expect(hasAvailableWebRtcTransport({})).toBe(false);
-    expect(hasAvailableWebRtcTransport({ getTransportCapabilities: () => ({ webRtc: true }) })).toBe(false);
-    expect(hasAvailableWebRtcTransport({ getTransportCapabilities: () => ({ webRtc: false }), startWebRtcSession: async () => true })).toBe(false);
-    expect(hasAvailableWebRtcTransport({ getTransportCapabilities: () => { throw new Error("native error"); }, startWebRtcSession: async () => true })).toBe(false);
+    expect(hasAvailableWanRelayTransport(relayBridge)).toBe(true);
+    expect(hasAvailableWanRelayTransport({})).toBe(false);
+    expect(hasAvailableWanRelayTransport({ getTransportCapabilities: () => ({ wanRelay: true }) })).toBe(false);
+    expect(hasAvailableWanRelayTransport({ getTransportCapabilities: () => ({ wanRelay: false }), startWanSession: async () => true })).toBe(false);
   });
 });

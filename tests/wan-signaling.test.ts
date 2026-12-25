@@ -30,6 +30,49 @@ function makeMessage(socket: WebSocket): Promise<Record<string, unknown>> {
   });
 }
 
+function makeBinaryMessage(socket: WebSocket): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    socket.once("message", (data, isBinary) => {
+      if (!isBinary) {
+        reject(new Error("expected a binary frame"));
+        return;
+      }
+      resolve(Buffer.isBuffer(data) ? data : Buffer.from(data as ArrayBuffer));
+    });
+  });
+}
+
+function expectNoMessage(socket: WebSocket, milliseconds = 75): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const onMessage = () => {
+      clearTimeout(timer);
+      socket.off("message", onMessage);
+      reject(new Error("received an unexpected message"));
+    };
+    const timer = setTimeout(() => {
+      socket.off("message", onMessage);
+      resolve();
+    }, milliseconds);
+    socket.on("message", onMessage);
+  });
+}
+
+function expectNoBinaryMessage(socket: WebSocket, milliseconds = 75): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const onMessage = (_data: WebSocket.RawData, isBinary: boolean) => {
+      if (!isBinary) return;
+      clearTimeout(timer);
+      socket.off("message", onMessage);
+      reject(new Error("received an unexpected binary message"));
+    };
+    const timer = setTimeout(() => {
+      socket.off("message", onMessage);
+      resolve();
+    }, milliseconds);
+    socket.on("message", onMessage);
+  });
+}
+
 async function listen(options: { ttl?: number; configureTurn?: boolean; trustedProxyAddresses?: string[] } = {}) {
   const app = express();
   const server = createServer(app);
@@ -128,6 +171,8 @@ it("joins two peers with the same proof and relays SDP only within their room", 
   expect(await sendJoin(first, ROOM_A, "station-1")).toMatchObject({
     type: "joined",
     peers: [],
+    relayProtocol: "andirinvox-radio-packet-v1",
+    maxPacketBytes: 1200,
   });
   const firstNotice = makeMessage(first);
   expect(await sendJoin(second, ROOM_A, "station-2")).toMatchObject({
@@ -170,6 +215,56 @@ it("joins two peers with the same proof and relays SDP only within their room", 
   });
   first.close();
   second.close();
+});
+
+it("relays opaque binary packets only to joined members of the same room", async () => {
+  const endpoint = await listen();
+  activeServers.push(endpoint.server);
+  const sender = await openSocket(endpoint.ws);
+  const recipient = await openSocket(endpoint.ws);
+  const otherRoomSender = await openSocket(endpoint.ws);
+  const otherRoomRecipient = await openSocket(endpoint.ws);
+  const unjoined = await openSocket(endpoint.ws);
+
+  const senderJoin = await sendJoin(sender, ROOM_A, "station-a1");
+  const recipientJoin = await sendJoin(recipient, ROOM_A, "station-a2");
+  expect(senderJoin).toMatchObject({
+    type: "joined",
+    relayProtocol: "andirinvox-radio-packet-v1",
+    maxPacketBytes: 1200,
+  });
+  expect(recipientJoin).toMatchObject({
+    type: "joined",
+    relayProtocol: "andirinvox-radio-packet-v1",
+    maxPacketBytes: 1200,
+  });
+  await sendJoin(otherRoomSender, ROOM_B, "station-b1");
+  await sendJoin(otherRoomRecipient, ROOM_B, "station-b2");
+
+  const packet = Buffer.from(
+    Array.from({ length: 1200 }, (_, index) => index % 256),
+  );
+  const receivedPacket = makeBinaryMessage(recipient);
+  const noCrossRoomPacket = expectNoMessage(otherRoomRecipient);
+  sender.send(packet, { binary: true });
+  expect(await receivedPacket).toEqual(packet);
+  await noCrossRoomPacket;
+
+  const ownRoomPacket = makeBinaryMessage(otherRoomRecipient);
+  const noDeliveryToRoomA = expectNoMessage(recipient);
+  otherRoomSender.send(Buffer.from([0, 255, 17, 128]), { binary: true });
+  expect(await ownRoomPacket).toEqual(Buffer.from([0, 255, 17, 128]));
+  await noDeliveryToRoomA;
+
+  const unjoinedClose = once(unjoined, "close");
+  unjoined.send(Buffer.from([1, 2, 3]), { binary: true });
+  await unjoinedClose;
+
+  const recipientNoOversize = expectNoBinaryMessage(recipient);
+  const senderClose = once(sender, "close");
+  sender.send(Buffer.alloc(1201, 7), { binary: true });
+  await senderClose;
+  await recipientNoOversize;
 });
 
 it("requires an active joined peer and matching proof for short-lived TURN credentials", async () => {

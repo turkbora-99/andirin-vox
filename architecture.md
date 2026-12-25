@@ -1,6 +1,6 @@
 # Andırın VOX — Mimari ve Tasarım
 
-Andırın VOX Android odaklı bir PTT arayüzüdür: LAN modu mevcut Wi‑Fi/hotspot UDP multicast yolunu, WAN modu WebRTC DataChannel'i, Otomatik Hibrit ise iki taşımanın eşzamanlı çalışmasını hedefler. Dört sekme `Telsiz`, `Arazi`, `Mesajlar` ve `Ayarlar` olarak kalır. Web/Expo Go önizlemesi gerçek UDP, WebRTC, mikrofon veya Android servis davranışı sağlamaz.
+Andırın VOX Android odaklı bir saha iletişim uygulamasıdır. Varsayılan iletişim yolu WSS üzerinden internet paket rölesidir; isteğe bağlı LAN UDP multicast ve Otomatik Hibrit alternatif olarak kalır. Dört sekme `Telsiz`, `Arazi`, `Mesajlar` ve `Ayarlar` olarak korunur. Web/Expo Go önizlemesi gerçek UDP, native mikrofon, arka plan servisi veya WAN saha kabulü sağlamaz.
 
 ## Tasarım sistemi
 
@@ -13,27 +13,29 @@ Renk, tipografi, aralık, geometri ve durum tokenlarının kanonik kaynağı [`d
 1. `app/(tabs)/*` dört ekranı ve tab rozetini içerir.
 2. `components/vox/field-chrome.tsx` tek satır HUD, bilgi modalı, durum rozeti, ses spektrumu ve sayaç halkasını sağlar.
 3. `components/vox/ui.tsx` ortak ekran, kart, düğme ve toast bileşenlerini sunar; ekranlar güvenli alan insetlerini kullanır.
-4. `components/vox/ActiveStations.tsx` Telsiz ve Mesajlar'da yalnız native servisten gelen aktif doğrulanmış istasyon listesini ortak sunar; Wi‑Fi/hotspot algısı, yerel servis hazır durumu ve eş sayısı ayrı gösterilir.
-5. `lib/radio-context.tsx` ayarları, SecureStore anahtarını, bağlantı/PTT/mesaj/konum durumunu ve native ses/istasyon telemetrisini bir araya getirir. Geçici canlı konumlar istasyon kimliğine göre tutulur, aktif istasyon görünürlüğünü kaybedince anında silinir; aktif kalsa bile 15 saniye yeni konum almazsa expiry timer state'ten temizler. Harita da aynı tazelik sınırını uygular. Eşik canlılık göstergesi için ürünün başlangıç tercihidir; bu telemetri mesaj/unread akışına girmez. `lib/radio-key.ts` 32 UTF‑8 bayt eşiğini ve OS kriptografik rastgele kaynağından anahtar üretimini ortaklaştırır.
+4. `components/vox/ActiveStations.tsx` Telsiz ve Mesajlar'da yalnız native servisten gelen aktif HMAC doğrulanmış istasyon listesini gösterir.
+5. `lib/radio-context.tsx` ayarları, SecureStore anahtarını, internet/ağ telemetrisini, bağlantı/yeniden bağlanma/PTT/mesaj/konum durumunu ve native istasyon telemetrisini bir araya getirir. WAN ve Hibrit'te gönderim ancak röle/eş yolu hazırsa etkinleşir.
 6. `src/core-protocol` TypeScript paket kodlama/çözme, HMAC, AES-GCM, konum/metin yükleri ve tekrar penceresi araçlarını içerir.
 7. `src/ptt` demo ve testlerde kullanılan PTT durum makinesidir.
-8. `modules/vox-radio/src` Expo Modules sözleşmesidir. `modules/vox-radio/android` Kotlin protokolü, UDP taşıması, ses I/O ve foreground servisini içerir.
-9. Tek seferlik konum `expo-location` ile foreground'da okunur. Canlı paylaşım ayrı, varsayılanı kapalı bir native opt-in'dir: kullanıcı görünür ekran üzerinden foreground konum izni verir, native radyo foreground service'ini `location` türüne yükseltir ve 5 saniye/5 metre eşiğinde HMAC doğrulamalı `LIVE_LOCATION=7` frame'i yollar. Arka plan konum izni istenmez; Android'in devam eden foreground-service bildirimi paylaşım açıkken görünür. Oturum kapanması veya kullanıcının durdurması listener'ı kaldırır.
-10. Ayarlar'daki ağ kısayolları Android `Linking.sendIntent` ile Wi‑Fi (`android.settings.WIFI_SETTINGS`) veya tethering (`android.settings.TETHER_SETTINGS`) ekranını açar. OEM ekranı sunmazsa genel sistem Ayarları'na düşer; ağ bağlantısı uygulama tarafından kurulmaz.
+8. `modules/vox-radio/src` Expo Modules sözleşmesidir. `modules/vox-radio/android` Kotlin protokolü, UDP LAN taşıması, WSS internet paket rölesi, native Opus, ses I/O ve foreground servisini içerir.
+9. Tek seferlik konum `expo-location` ile foreground'da okunur. Canlı paylaşım ayrı, varsayılanı kapalı bir native opt-in'dir. Uygulama arka plan konum izni talep etmez.
+10. `VoxRadioModule` `registerDefaultNetworkCallback` ile varsayılan ağın türünü, `NET_CAPABILITY_VALIDATED` internet doğrulamasını, ölçümlülüğü, Android Data Saver durumunu ve raporlanabilen uygulama arka plan kısıtını izler. Bu native ağ raporu tek başına per-app mobil veri engelini tüm OEM'lerde teşhis ettiği iddiasında değildir.
 
-## WAN ve hibrit taşıma
+## WAN paket rölesi ve hibrit taşıma
 
-LAN taşıması `UdpRadioTransport` ve mevcut v2/v3 radyo paketlerini kullanmaya devam eder. WAN aynı kimlik doğrulamalı radyo paketini DTLS'li WebRTC DataChannel içinde taşır; uygulama AES-256-GCM/HMAC katmanı, DataChannel/DTLS'den bağımsız olarak korunur. HMAC anahtarı HTTP veya signaling mesajına eklenmez. Oda kimliği `HMAC-SHA256(channelKey, "andirinvox-room-v1|group|port|channel")` bağlamından; oda capability proof'u ise farklı v1 bağlamından türetilir. Sunucu yalnızca geçici proof hash'ini bellekte tutar, ham kanal anahtarını almaz veya loglamaz.
+LAN taşıması `UdpRadioTransport` ve mevcut v2/v3 radyo paketlerini değiştirmeden kullanır. WAN, signaling WebSocket'i üzerinde ikili frame rölesi kullanır. Oda kimliği `HMAC-SHA256(channelKey, "andirinvox-room-v1|group|port|channel")` bağlamından, oda proof'u farklı v1 bağlamından türetilir. Ham kanal anahtarı HTTP/signaling/röle sunucusuna gönderilmez.
 
-WSS `/api/wan-signaling` sadece `join`, `offer`, `answer` ve `ice` mesajlarını geçici olarak iletir. İlk peer oda capability proof'unu kurar; sonraki peers aynı proof'u sunmadan odaya giremez. TURN credential endpoint'i yalnız etkin odada proof'u doğrulayınca kısa TTL Coturn REST credential verir. Oda ve peer state'i tek backend process'indedir; dağıtım tek instance olarak sınırlandırılır. Coturn'ta total/user quota ve bitrate limitleri, edge'de TLS ve IP hız sınırı gerekir. Oda proof'u istasyon kimliği veya kanal anahtarından bağımsız bir yetki sistemi değildir; ortak anahtarı bilen herkes katılabilir ve grup içi kötü niyete karşı per-station identity sağlamaz.
+WSS `/api/wan-signaling` join/peer kontrolü ve opak ikili paketleri aynı process-local odaya iletir. Sunucu binary relay yeteneğini `joined` yanıtında ilan eder; eski yayın bunu ilan etmediği için yeni istemci eski backend'e bağlanmayı hazır/çalışır göstermez. Sunucu yalnız oda proof hash'ini bellekte tutar, radyo paketinin AES-GCM/HMAC içeriğini çözmez, mesaj/konum saklamaz ve kesinti sonrası store-and-forward sağlamaz. WSS taşıması NAT/CGNAT içinden tek HTTPS/WSS bağlantısını kullanır; TURN service gerektirmez. Bu yolun gerçek cihaz gecikmesi ve throughput'u saha testine tabidir.
 
-WAN audio codec'i 16 kHz mono, 20 ms Opus hedefiyle kullanılır; iki peer uyumlu codec protokol el sıkışmasını tamamlamadan `AUDIO` yayınlanmaz. LAN codec'i ham PCM16 olarak değişmeden kalır. HYBRID aynı mantıksal audio frame'in tür, oturum ve sıra numarasını iki yolda korur; ses payload'ları ise aynı değildir: LAN legacy uyumlu PCM16, WAN Opus taşır. Alıcı önce HMAC/replay doğrulaması yapar, sonra geliş taşımasına göre jitter buffer içinde PCM/Opus etiketini kullanır; aynı sıra numaralı ikinci frame replay guard tarafından atılır. Kontrol, metin ve konum yükleri iki yolda aynı kalır. ICE restart `ConnectivityManager.NetworkCallback` ağ değişiminde denenir. Bir taşıma kaybolup diğeri çalışıyorsa oturum sürer ve kullanılabilir yol durumu gösterilir; ikisi de yoksa oturum kapatılır.
+Signaling odaları ve peer listesi tek backend process'inde geçicidir; restart veya ölçekli çok instance ortamında süreklilik garantisi yoktur. İkili frame en fazla 1.200 bayt, oda en fazla sekiz peer, signaling/IP el sıkışması ve her socket'in paket/saniye ile bayt akışı sınırlandırılır. Gelen frame yalnız aynı odadaki diğer üyelere kopyalanır; sunucu oda dışına rota seçemez.
 
-Expo modülü açılışta yalnızca WebRTC Java API'sinin APK'da bulunduğunu kontrol eder; JNI/native PeerConnectionFactory LAN açılışında başlatılmaz. Gerçek factory yalnızca kullanıcı WAN oturumu başlatınca oluşturulur; native linkage hatası oturum hata olayı olarak UI'a taşınır. `webRtc:true` yalnız paket bileşeninin varlığını gösterir, cihaz desteği veya çalışan ağ oturumu kanıtı değildir. WAN taşıması Android compile ve gerçek cihaz kabul testleri geçmeden çalışır kabul edilmemelidir. Self-host Docker/Caddy/Coturn paketi yalnız dağıtım talimatı/konfigürasyon şablonudur; ücretli sunucu veya servis başlatılmış değildir.
+Android `ConnectivityManager.NetworkCallback` varsayılan ağ değişimini algılar; WAN transport aktif WebSocket'i yeniler, kopmalarda artan bekleme süresiyle tekrar bağlanır ve `join` proof'u ile peer durumunu yeniden alır. Yeniden katılım boyunca WAN hazır değildir; mesaj/PTT gönderimi UI tarafından kilitlenir. Android ağ durum kartı internet yok, Wi‑Fi, mobil veri, ölçümlü ağ, Data Saver ve raporlanabilen arka plan kısıtını açıkça ayırır.
+
+WAN audio codec'i gerçek native Concentus Opus 16 kHz mono, 20 ms hedefiyle kullanılır. LAN codec'i ham PCM16 olarak değişmeden kalır. Hibrit aynı mantıksal audio frame'i LAN'a PCM16, WAN rölesine Opus olarak kodlar; paket HMAC/replay doğrulaması peer'de yapılır. Bir yol ayakta diğerinin kaybı varsa yalnız çalışan yol kullanılabilir olarak gösterilir. PTT'nin real-time kalitesi Android build ve iki ağdaki test tamamlanmadan kanıtlanmış sayılmaz.
 
 ## Paket protokolü
 
-Bütün çok baytlı alanlar big-endian'dir. UDP datagramı dış HMAC etiketi dahil en çok 1.200 bayttır. Her iki sürümde başlık 20 bayttır.
+Bütün çok baytlı alanlar big-endian'dir. LAN UDP datagramı ve WAN relay frame'i dış HMAC etiketi dahil en çok 1.200 bayttır. Başlık 20 bayttır.
 
 | Ofset | Boyut | Alan |
 | --- | ---: | --- |
@@ -49,28 +51,26 @@ Bütün çok baytlı alanlar big-endian'dir. UDP datagramı dış HMAC etiketi d
 | 20 | değişken | Gönderen kimliği ve payload |
 | son | 16 | Başlık ve gövde üstündeki HMAC-SHA256 ilk 16 baytı |
 
-Şifreleme kapalıyken v2 payload'ı açık taşır; dış HMAC doğruluk/bütünlük denetimi yapar, gizlilik sağlamaz. Şifreleme açıkken v3 kullanılır. AES‑256 anahtarı `SHA‑256(kanal anahtarı)` ile türetilir. Payload, rastgele 12 bayt nonce, AES‑GCM ciphertext ve 16 bayt GCM etiketi içerir. Başlık ve gönderen alanı GCM AAD'sidir. Dış HMAC şifreli payload'ı da kapsar ve GCM çözmeden önce doğrulanır. İstemciler aynı kipte olmalıdır; v2/v3 kip uyuşmazlığındaki paketler reddedilir.
+Şifreleme kapalıyken v2 payload'ı açık taşır; dış HMAC bütünlük denetimi yapar, gizlilik sağlamaz. Şifreleme açıkken v3 kullanılır. AES‑256 anahtarı `SHA‑256(kanal anahtarı)` ile türetilir; payload rastgele 12 bayt nonce, AES-GCM ciphertext ve 16 bayt etiketi içerir. WAN/HYBRID şifreleme kapalıysa reddedilir. Ağ rölesi radyo paketlerini yorumlamadan kopyalar.
 
-Anahtar bütün eşlerde ortaktır. İstasyon kimliği tek başına kriptografik kimlik kanıtı değildir; ortak anahtarı bilen bir katılımcı başka kimlik kullanabilir. Anahtar rotasyonu, istasyon başına anahtar ve ileri gizlilik yoktur. QR/yapılandırma kodu kanal anahtarını düz metin olarak içerir.
+`LOCATION` ve `LIVE_LOCATION` yükü 24 bayttır: enlem double, boylam double, doğruluk float (`-1` bilinmiyor), rakım float (NaN bilinmiyor). `TEXT` 1–512 UTF‑8 bayttır; arayüz mesajı 180 karakterle sınırlar.
 
-`LOCATION` ve `LIVE_LOCATION` yükü 24 bayttır: enlem double, boylam double, doğruluk float (`-1` bilinmiyor), rakım float (NaN bilinmiyor). Tek-seferlik `LOCATION` mesaj/unread üretir; `LIVE_LOCATION` yalnız geçici konum telemetrisini günceller. `TEXT` 1–512 UTF‑8 bayttır. Mesaj arayüzü 180 karakter sınırı uygular.
+Ses çerçevesi 16 kHz mono PCM16, 20 ms ve 640 bayttır. LAN'da PCM16 (yaklaşık 256 kbit/s ham örnek hızı), WAN'da gerçek native Opus yaklaşık 20 kbit/s hedefiyle taşınır. Hibrit her taşıma için bu iki biçimi kullanır.
 
-Mikrofondan alınan çerçeve 16 kHz mono PCM16, 20 ms ve 640 bayttır. LAN'da PCM olarak gönderilir (yaklaşık 256 kbit/s ham örnek hızı); WAN'da gerçek Concentus Opus kodlayıcısı 20 kbit/s hedefiyle değişken uzunluklu paket üretir. HYBRID her taşıma için bu iki ayrı yük biçimini kullanır; codec işaretleyicisi yalnız cihaz içi jitter buffer'a eklenir, eski LAN wire formatı değişmez.
+Kanal anahtarı bütün eşlerde ortaktır. İstasyon kimliği tek başına kriptografik kimlik kanıtı değildir; anahtarı bilen biri başka kimlik kullanabilir. Anahtar rotasyonu, istasyon başına anahtar ve ileri gizlilik yoktur. QR/yapılandırma kodu kanal anahtarını düz metin içerir.
 
 ## Android servis ve telemetri
 
-`ACTION_START` foreground servisini başlatır. Servis komutlarını tek executor'da sıralar. PTT yayın başlangıcında 30 saniyelik native zaman aşımı kurar; UI sayacı ikincil korumadır. Serbest bırakma/hata yolları ses yakalama, ses efektleri, audio focus, multicast kilidi ve CPU kilidini bırakır.
+`ACTION_START` foreground servisini başlatır. PTT yayını 30 saniyelik native zaman aşımıyla kesilir. Serbest bırakma/hata yolları ses yakalama, ses efektleri, audio focus, multicast kilidi ve CPU kilidini bırakır. CPU WakeLock uzun süreli ekran-kapalı davranışı için cihazda ayrıca sınanmalıdır.
 
-Ses seviyesi AudioRecord'dan alınan PCM16 çerçevesinin RMS değeriyle dBFS olarak hesaplanır ve en fazla saniyede 10 kez `onAudioLevel` ile gönderilir. AEC/NS/AGC alanları Android efektlerinin gerçek etkin durumudur. İlk olay gelene kadar UI değeri ölçülmüyor gösterir.
+Ses seviyesi AudioRecord PCM16 RMS değerinden dBFS hesaplanarak en fazla saniyede 10 kez gönderilir. AEC/NS/AGC alanları Android efektlerinin gerçek etkin durumudur. İlk olay gelene kadar UI değeri ölçülmüyor gösterir.
 
-Her yerel istasyon iki saniyede bir HEARTBEAT yoklaması yollar. Uyumlu eş yanıtından RTT ölçülür. Bir istasyon son HMAC doğrulanmış geçerli paketten sekiz saniye sonra aktif listeden düşer; aynı anda geçici canlı pin'i de silinir. Eski v2 eşler ya da heartbeat yanıtlamayan istemciler için RTT garantisi yoktur. Multicast ve AP isolation durumu otomatik doğrulanmaz. UI, Wi‑Fi/hotspot algısını, yerel soket hazır durumunu ve doğrulanmış eş sayısını ayrı gösterir; taşıma multicast-only'dir ve hotspot/guest AP filtrelemesi için unicast fallback sunmaz.
+Her istasyon iki saniyede bir HEARTBEAT yoklaması yollar. Eş yanıtından RTT ölçülür. Son HMAC doğrulanmış geçerli paketten sekiz saniye sonra istasyon aktif listeden düşer. Bu eş durumu yalnız çevrimiçi anda taşınır; geçmiş/presence veritabanında tutulmaz.
 
 ## Harita ve konum
 
-Harita OpenTopoMap raster karolarını çevrimiçi yükler. Varsayılan merkez Andırın'dır (37.57639, 36.35056). Kullanıcı konum düğmesiyle foreground fix alınır. Haritada geçmiş tek-seferlik mesaj konumları ve ayrı canlı aktif-peer işaretleri bulunabilir. Canlı pin adı, doğruluk ve son güncelleme yaşı gösterilir; yalnız aktif HMAC doğrulanmış peer'lerin son 15 saniyede alınmış konumu render edilir. Daha eski konum state'ten de silinir. Kendi son konum işareti foreground fix/canlı konum olaylarıyla beslenir. Doğruluk halkası mevcut ölçülen fix doğruluğuyla çizilir. Mesafe/kerteriz, mevcut konum ve seçilen paylaşılan pin birlikte varsa hesaplanır; cihaz pusulası heading'i iddia edilmez.
-
-Karolar çevrimdışı indirilmez ve çevrimdışı harita garantisi yoktur. Atıf harita üstünde görünür. GPS ve LAN iletişimi karo indirme durumundan bağımsızdır.
+Harita OpenTopoMap raster karolarını çevrimiçi yükler. Varsayılan merkez Andırın'dır (37.57639, 36.35056). Canlı pinler yalnız aktif HMAC doğrulanmış peer'lerin son 15 saniyede alınmış konumlarını render eder. Canlı konum geçici telemetri olup mesaj/unread akışına girmez. Karolar çevrimdışı indirilmez ve çevrimdışı harita garantisi yoktur.
 
 ## Doğrulama ve sınırlar
 
-TypeScript kontrolü, Vitest, lint ve Expo bağımlılık kontrolü çalıştırılabilir. Kotlin kaynak testleri Android SDK/Gradle/adb bulunmadığı için bu Sandbox'ta koşturulamaz. Android derlemesi ve fiziksel cihaz kabul testi yapılmış sayılmaz. Multicast/hotspot, canlı konum izni/servis bildirimi, ekran kilidi, OEM pil politikası ve ses efektleri gerçek cihazlarda doğrulanmalıdır. Bu uygulama yaşam güvenliği sertifikalı telsiz değildir.
+TypeScript kontrolü, Vitest, lint, Expo bağımlılık denetimi ve local server WebSocket relay testleri çalıştırılabilir. Bunlar Android SDK/Gradle/adb, APK, mobil operatör, Wi‑Fi→mobil geçişi veya fiziksel PTT ölçümü yerine geçmez. Aynı Wi‑Fi, Wi‑Fi+mobil, iki ayrı mobil ağ, geçiş/kesinti, mesaj/konum/presence ve gerçek native Opus PTT sahada ayrıca test edilmelidir. Yayındaki backend'e değişiklik yapmak ayrı bir yayın eylemidir; onay olmadan yapılmaz.

@@ -95,7 +95,7 @@ class WanWebRtcTransport(
   @Volatile private var webSocket: WebSocket? = null
   @Volatile private var joined = false
   @Volatile private var allPeersReady = false
-  val isReady: Boolean get() = allPeersReady && !closed.get()
+  override val isReady: Boolean get() = allPeersReady && !closed.get()
   private var iceServers: List<PeerConnection.IceServer> = emptyList()
   private var turnRefresh: ScheduledFuture<*>? = null
   private var networkCallbackRegistered = false

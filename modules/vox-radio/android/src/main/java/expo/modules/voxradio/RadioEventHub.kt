@@ -6,6 +6,7 @@ import java.util.concurrent.CopyOnWriteArraySet
 
 internal object RadioRuntimeState {
   @Volatile var status: String = "IDLE"
+  @Volatile var transportReady: Boolean = false
   @Volatile var activeSpeakerId: String? = null
   @Volatile var activeSpeakerName: String? = null
 }

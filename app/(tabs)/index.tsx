@@ -7,7 +7,7 @@ import { AudioSpectrum, CountdownRing, FieldTopBar, StateBadge } from "@/compone
 import { ActiveStations } from "@/components/vox/ActiveStations";
 import { Panel, Screen, Toast } from "@/components/vox/ui";
 import { Vox } from "@/constants/vox-theme";
-import { hasAvailableWebRtcTransport, requiresWebRtc } from "@/lib/network-mode";
+import { hasAvailableWanRelayTransport, requiresWanRelay } from "@/lib/network-mode";
 import { useRadio } from "@/lib/radio-context";
 import { getNativeRadio } from "@/lib/vox-radio";
 
@@ -150,12 +150,12 @@ export default function RadioScreen() {
     ? `${audioTelemetry.dbfs.toFixed(1)} dBFS`
     : "— dBFS";
   const mode = connectionMode;
-  const webRtcAvailable = hasAvailableWebRtcTransport(getNativeRadio());
+  const wanRelayAvailable = hasAvailableWanRelayTransport(getNativeRadio());
   const infoItems = [
     connectionMode === "demo" || !nativeAvailable
-      ? "Önizleme modunda gerçek ses veya UDP yayını yapılmaz. Yerel telsiz, desteklenen Android native derlemesi gerektirir."
-      : "Yerel radyo bağlantısı desteklenen Android native derlemesinde çalışır.",
-    "Ses yolu PCM16 kullanır (yaklaşık 256 kb/s); Opus bu uygulamada mevcut değildir.",
+      ? "Önizleme modunda gerçek ses veya ağ yayını yapılmaz. Canlı PTT için Android native derlemesi ve iki eş gerekir."
+      : settings.networkMode === "LAN" ? "LAN modu aynı yerel ağda UDP multicast kullanır." : "WAN modu WSS internet rölesi kullanır; aynı Wi‑Fi gerekmez.",
+    "LAN sesi PCM16; WAN sesi native Opus olarak kodlanır. Her iki yol cihazda ve gerçek ağlarda ayrıca sınanmalıdır.",
     "dBFS ve AEC / NS / AGC değerleri yalnızca native ses telemetrisi geldiğinde gösterilir; öncesinde — görünür.",
     `Şifreleme ayarı: ${settings.encryptionEnabled ? "açık" : "kapalı"}. Ayrıntılar için Ayarlar'ı kontrol edin.`,
     "PTT, yerel 30 saniyelik güvenlik süresi sonunda otomatik bırakılır.",
@@ -179,11 +179,11 @@ export default function RadioScreen() {
           infoItems={infoItems}
         />
 
-        {(connectionMode === "demo" || !nativeAvailable || (requiresWebRtc(settings.networkMode) && !webRtcAvailable)) && (
+        {(connectionMode === "demo" || !nativeAvailable || (requiresWanRelay(settings.networkMode) && !wanRelayAvailable)) && (
           <View style={styles.notice}>
             <Ionicons name="information-circle-outline" size={16} color={Vox.amber} />
             <Text style={styles.noticeText}>
-              {requiresWebRtc(settings.networkMode) && !webRtcAvailable ? "WAN/HYBRID başlatılamaz · WebRTC bileşeni APK içinde bulunamadı" : connectionMode === "demo" ? "Önizleme · gerçek ses / ağ yayını yok" : "Native radyo modülü kullanılamıyor"}
+              {requiresWanRelay(settings.networkMode) && !wanRelayAvailable ? "WAN/HYBRID başlatılamaz · WSS relay native modülü gerekli" : connectionMode === "demo" ? "Önizleme · gerçek ses / ağ yayını yok" : "Native radyo modülü kullanılamıyor"}
             </Text>
           </View>
         )}
@@ -296,16 +296,16 @@ export default function RadioScreen() {
           </View>
         </Panel>
 
-        <ActiveStations stations={stations} connected={connected} localReady={localReady} connectionMode={connectionMode} wifiStatus={wifiStatus} />
+        <ActiveStations stations={stations} connected={connected} localReady={localReady} connectionMode={connectionMode} networkMode={settings.networkMode} wifiStatus={wifiStatus} />
 
         <Panel style={styles.connectionPanel}>
           <View style={styles.connectionCopy}>
-            <Text style={styles.sectionTitle}>{connected ? connectionMode === "native" ? serviceStarting ? "Servis başlatılıyor" : stations.length > 0 ? `${stations.length} eş bulundu` : "Yerel oturum açık · eş aranıyor" : "Demo açık · LAN yok" : "Oturum kapalı"}</Text>
-            <Text style={styles.panelCaption}>{connected ? `${settings.group}:${settings.port} · ${connectionMode === "native" ? settings.networkMode === "LAN" ? "yerel multicast" : "native WebRTC" : "önizleme"}` : requiresWebRtc(settings.networkMode) ? "WAN/HYBRID için native WebRTC backend gerekir; demo bağlantısı başlatılmaz." : "Yerel kanala katılmak için oturum açın."}</Text>
+            <Text style={styles.sectionTitle}>{connected ? connectionMode === "native" ? serviceStarting ? "Ağ taşımasına bağlanıyor / eş bekleniyor" : stations.length > 0 ? `${stations.length} eş bulundu` : settings.networkMode === "LAN" ? "LAN oturumu açık · eş aranıyor" : settings.networkMode === "HYBRID" ? "Hibrit oturum açık · eş aranıyor" : "WAN oturumu açık · eş aranıyor" : "Demo açık · gerçek ağ yok" : "Oturum kapalı"}</Text>
+            <Text style={styles.panelCaption}>{connected ? `${settings.networkMode === "LAN" ? `${settings.group}:${settings.port} · yerel multicast` : settings.networkMode === "HYBRID" ? "yerel multicast + WSS internet rölesi" : "WSS internet rölesi"} · ${connectionMode === "native" ? "native" : "önizleme"}` : requiresWanRelay(settings.networkMode) ? "WAN için güncel binary relay backend'i ve internet bağlantısı gerekir; eski backend hazır sayılmaz." : "Yerel kanala katılmak için oturum açın."}</Text>
           </View>
           <Pressable accessibilityRole="button" accessibilityLabel={connected ? "Radyo oturumunu kapat" : "Radyo oturumunu aç"} onPress={toggleConnection} style={[styles.connectionButton, connected && styles.disconnectButton]}>
             <Ionicons name={connected ? "power" : "flash-outline"} size={17} color={connected ? Vox.coral : Vox.background} />
-            <Text style={[styles.connectionButtonText, connected && { color: Vox.coral }]}>{connected ? "KES" : requiresWebRtc(settings.networkMode) && !webRtcAvailable ? "WEBRTC GEREKLİ" : nativeAvailable ? "AÇ" : settings.networkMode === "LAN" ? "DEMO" : "WAN"}</Text>
+            <Text style={[styles.connectionButtonText, connected && { color: Vox.coral }]}>{connected ? "KES" : requiresWanRelay(settings.networkMode) && !wanRelayAvailable ? "WAN RÖLESİ GEREKLİ" : nativeAvailable ? "AÇ" : settings.networkMode === "LAN" ? "DEMO" : "WAN"}</Text>
           </Pressable>
         </Panel>
 

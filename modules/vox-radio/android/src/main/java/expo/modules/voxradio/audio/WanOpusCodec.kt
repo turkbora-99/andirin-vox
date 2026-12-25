@@ -7,7 +7,7 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
 /**
- * Stateful Opus codec used only by a future WAN transport. LAN intentionally continues to use
+ * Stateful Opus codec used by the WAN packet relay. LAN intentionally continues to use
  * [PassThroughOpusCodec] so its PCM16 packet bytes remain unchanged.
  */
 class WanOpusCodec : OpusCodec {

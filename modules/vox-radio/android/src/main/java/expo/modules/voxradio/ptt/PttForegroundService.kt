@@ -37,7 +37,7 @@ import expo.modules.voxradio.network.FrameJitterBuffer
 import expo.modules.voxradio.network.HybridAudioPayload
 import expo.modules.voxradio.network.RadioTransport
 import expo.modules.voxradio.network.UdpRadioTransport
-import expo.modules.voxradio.network.WanWebRtcTransport
+import expo.modules.voxradio.network.WanRelayTransport
 import expo.modules.voxradio.protocol.FrameType
 import expo.modules.voxradio.protocol.PacketReplayGuard
 import expo.modules.voxradio.protocol.RadioPacket
@@ -105,7 +105,7 @@ class PttForegroundService : Service() {
   private var wanCodecUnavailableReason: String? = null
 
   @Volatile private var transports: List<RadioTransport> = emptyList()
-  @Volatile private var wanTransport: WanWebRtcTransport? = null
+  @Volatile private var wanTransport: WanRelayTransport? = null
   @Volatile private var running = false
   @Volatile private var audioRecord: AudioRecord? = null
   @Volatile private var audioTrack: AudioTrack? = null
@@ -148,7 +148,7 @@ class PttForegroundService : Service() {
 
   override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
     val command = intent ?: return START_NOT_STICKY
-    if (command.action == ACTION_START) startAsForeground()
+    if (command.action == ACTION_START) startAsForeground(command)
     serviceExecutor.execute {
       try {
         when (command.action) {
@@ -173,9 +173,14 @@ class PttForegroundService : Service() {
     return START_NOT_STICKY
   }
 
-  private fun startAsForeground() {
+  private fun startAsForeground(intent: Intent) {
     createNotificationChannel()
-    val notification = buildNotification("Yerel kanal hazırlanıyor")
+    val preparation = when (intent.getStringExtra(EXTRA_NETWORK_MODE) ?: "LAN") {
+      "WAN" -> "İnternet rölesine bağlanıyor"
+      "HYBRID" -> "İnternet ve yerel taşıma hazırlanıyor"
+      else -> "Yerel radyo hazırlanıyor"
+    }
+    val notification = buildNotification(preparation)
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
       startForeground(
         NOTIFICATION_ID,
@@ -213,7 +218,8 @@ class PttForegroundService : Service() {
   }
 
   private fun startLiveLocation() {
-    if (!running) throw IllegalStateException("Önce yerel radyo oturumunu açın.")
+    if (!running) throw IllegalStateException("Önce radyo oturumunu açın.")
+    if (transports.none { it.isReady }) throw IllegalStateException("Ağ taşıması hazır değil; canlı konum başlatılmadı.")
     if (liveLocationSharing) return
     if (checkSelfPermission(android.Manifest.permission.ACCESS_FINE_LOCATION) != android.content.pm.PackageManager.PERMISSION_GRANTED &&
       checkSelfPermission(android.Manifest.permission.ACCESS_COARSE_LOCATION) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
@@ -296,7 +302,8 @@ class PttForegroundService : Service() {
     pttStateMachine = PttStateMachine(senderId, LEASE_TIMEOUT_MS)
     running = true
     RadioRuntimeState.status = "CONNECTING"
-    emitStatus("CONNECTING", "Yerel ağ açılıyor")
+    RadioRuntimeState.transportReady = false
+    emitStatus("CONNECTING", if (networkMode == "LAN") "Yerel ağ açılıyor" else "İnternet rölesi açılıyor")
   }
 
   private fun openTransport() {
@@ -321,9 +328,9 @@ class PttForegroundService : Service() {
         }
       }
       if (networkMode != "LAN" && wanCodec != null) {
-        var wan: WanWebRtcTransport? = null
+        var wan: WanRelayTransport? = null
         try {
-          val created = WanWebRtcTransport(
+          val created = WanRelayTransport(
             context = applicationContext,
             apiBaseUrl = apiBaseUrl,
             group = groupAddress,
@@ -331,8 +338,8 @@ class PttForegroundService : Service() {
             channel = channel,
             secret = secret.copyOf(),
             onPacket = { bytes -> postService { handleDatagram(bytes, PacketTransport.WAN) } },
-            onReadiness = { _, _, detail -> postService {
-              if (running) updateTransportStatus(detail)
+              onReadiness = { _, _, detail -> postService {
+                if (running) updateTransportStatus(detail)
             } },
             onFailure = { message -> wan?.let { failed -> postService { handleTransportFailure(failed, message) } } },
           )
@@ -379,7 +386,7 @@ class PttForegroundService : Service() {
     val wanReady = transports.any { it === wanTransport } && wanTransport?.isReady == true
     val (state, detail) = when (networkMode) {
       "LAN" -> if (udpReady) "IDLE" to "Multicast hazır" else "CONNECTING" to (fallbackDetail ?: "Yerel multicast bekleniyor")
-      "WAN" -> if (wanReady) "IDLE" to (fallbackDetail ?: "WAN hazır · Opus/16000/1/20ms") else "CONNECTING" to (fallbackDetail ?: "WAN eş istasyonu bekleniyor")
+      "WAN" -> if (wanReady) "IDLE" to (fallbackDetail ?: "WAN hazır · WSS/Opus/16000/1/20ms") else "CONNECTING" to (fallbackDetail ?: "WAN eş istasyonu bekleniyor")
       else -> when {
         udpReady && wanReady -> "IDLE" to "HYBRID · LAN + WAN hazır"
         udpReady -> "IDLE" to "HYBRID · LAN hazır; WAN eş istasyonu bekleniyor"
@@ -388,6 +395,7 @@ class PttForegroundService : Service() {
         else -> "CONNECTING" to (fallbackDetail ?: "HYBRID · taşıma yolu bekleniyor")
       }
     }
+    RadioRuntimeState.transportReady = transports.any { it.isReady }
     emitStatus(state, detail)
     updateNotification("Kanal $channel · $detail")
   }
@@ -408,7 +416,7 @@ class PttForegroundService : Service() {
 
   private fun beginTransmit() {
     if (!running) {
-      emitStatus("ERROR", "Önce yerel kanala bağlanın")
+      emitStatus("ERROR", "Önce radyo kanalına bağlanın")
       return
     }
     if (networkMode == "WAN" && wanTransport?.isReady != true) {
@@ -708,11 +716,19 @@ class PttForegroundService : Service() {
       emitStatus("ERROR", "Mesaj gönderilemedi: bağlantı veya mesaj boyutunu kontrol edin")
       return
     }
+    if (transports.none { it.isReady }) {
+      emitStatus("WARNING", "Ağ taşıması hazır değil; mesaj gönderilmedi")
+      return
+    }
     sendFrame(FrameType.TEXT, bytes)
   }
 
   private fun sendLocation(intent: Intent) {
     if (!running) return
+    if (transports.none { it.isReady }) {
+      emitStatus("WARNING", "Ağ taşıması hazır değil; konum gönderilmedi")
+      return
+    }
     try {
       val latitude = intent.getDoubleExtra(EXTRA_LATITUDE, Double.NaN)
       val longitude = intent.getDoubleExtra(EXTRA_LONGITUDE, Double.NaN)
@@ -728,7 +744,7 @@ class PttForegroundService : Service() {
     try {
       synchronized(sendLock) {
         if (type == FrameType.AUDIO && !transmitting) return
-        val targets = transports
+        val targets = transports.filter { it.isReady }
         if (targets.isEmpty()) return
         val sequence = sequences.getValue(type).getAndUpdate { (it + 1) and 0xffffffffL }
         val timestamp = System.currentTimeMillis()
@@ -957,6 +973,7 @@ class PttForegroundService : Service() {
     activeSpeakerName = null
     activeSpeakerSessionId = null
     RadioRuntimeState.status = "IDLE"
+    RadioRuntimeState.transportReady = false
     RadioRuntimeState.activeSpeakerId = null
     RadioRuntimeState.activeSpeakerName = null
   }

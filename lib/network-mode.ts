@@ -4,9 +4,9 @@ export const NETWORK_MODES = ["LAN", "WAN", "HYBRID"] as const;
 
 export type NetworkMode = (typeof NETWORK_MODES)[number];
 
-export type WebRtcTransportBridge = {
-  getTransportCapabilities?: () => { webRtc?: unknown };
-  startWebRtcSession?: (...args: [string, number, number, string, string, string, boolean, string]) => Promise<boolean>;
+export type WanRelayTransportBridge = {
+  getTransportCapabilities?: () => { wanRelay?: unknown };
+  startWanSession?: (...args: [string, number, number, string, string, string, boolean, string]) => Promise<boolean>;
 };
 
 export type SharedChannelConfig = {
@@ -27,25 +27,25 @@ export function isNetworkMode(value: unknown): value is NetworkMode {
 }
 
 export function normalizeNetworkMode(value: unknown): NetworkMode {
-  return isNetworkMode(value) ? value : "LAN";
+  return isNetworkMode(value) ? value : "WAN";
 }
 
-export function requiresWebRtc(mode: NetworkMode): boolean {
+export function requiresWanRelay(mode: NetworkMode): boolean {
   return mode === "WAN" || mode === "HYBRID";
 }
 
-export function requiresWebRtcAvailability(mode: NetworkMode): boolean {
+export function requiresWanRelayAvailability(mode: NetworkMode): boolean {
   return mode === "WAN";
 }
 
 export function requiresEncryption(mode: NetworkMode): boolean {
-  return requiresWebRtc(mode);
+  return requiresWanRelay(mode);
 }
 
-export function hasAvailableWebRtcTransport(bridge: WebRtcTransportBridge | null | undefined): boolean {
-  if (!bridge || typeof bridge.getTransportCapabilities !== "function" || typeof bridge.startWebRtcSession !== "function") return false;
+export function hasAvailableWanRelayTransport(bridge: WanRelayTransportBridge | null | undefined): boolean {
+  if (!bridge || typeof bridge.getTransportCapabilities !== "function" || typeof bridge.startWanSession !== "function") return false;
   try {
-    return bridge.getTransportCapabilities().webRtc === true;
+    return bridge.getTransportCapabilities().wanRelay === true;
   } catch {
     return false;
   }

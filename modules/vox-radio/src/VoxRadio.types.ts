@@ -1,6 +1,17 @@
-export type WifiStatus = { wifiConnected: boolean; hotspotActive: boolean; localNetworkAvailable: boolean };
+export type WifiStatus = {
+  wifiConnected: boolean;
+  hotspotActive: boolean;
+  localNetworkAvailable: boolean;
+  networkType: "WIFI" | "MOBILE" | "VPN" | "ETHERNET" | "OTHER" | "NONE" | "UNKNOWN";
+  internetValidated: boolean;
+  metered: boolean;
+  dataSaverEnabled: boolean;
+  dataSaverWhitelisted: boolean;
+  backgroundRestricted: boolean;
+};
+export type LocalWifiStatus = Pick<WifiStatus, "wifiConnected" | "hotspotActive" | "localNetworkAvailable">;
 export type LocalHotspot = { active: boolean; ssid?: string | null; passphrase?: string | null; error?: string };
-export type VoxRadioTransportCapabilities = { webRtc: boolean };
+export type VoxRadioTransportCapabilities = { wanRelay: boolean; webRtc?: boolean };
 
 export type VoxRadioStatus = {
   state: "IDLE" | "TRANSMITTING" | "RECEIVING" | "CHANNEL_BUSY" | "CONNECTING" | "ERROR" | "WARNING";
@@ -44,7 +55,8 @@ export type VoxRadioEvents = {
   onAudioLevel: (event: { dbfs: number; aec: boolean; ns: boolean; agc: boolean; codec: "PCM16" | "Opus"; bitrateKbps: number }) => void;
   onStations: (event: { stations: Array<{ senderId: string; lastSeenMs: number; rttMs: number | null }> }) => void;
   onHotspotStatus: (event: LocalHotspot) => void;
-  onWifiStatus: (event: WifiStatus) => void;
+  onWifiStatus: (event: LocalWifiStatus) => void;
+  onNetworkStatus: (event: WifiStatus) => void;
 };
 
 export type VoxRadioSessionConfig = {

@@ -13,6 +13,12 @@ const IP_WINDOW_MS = 60_000;
 const MAX_HANDSHAKES_PER_IP = 20;
 const MESSAGE_WINDOW_MS = 10_000;
 const MAX_MESSAGES_PER_SOCKET = 60;
+const BINARY_PACKET_WINDOW_MS = 10_000;
+const MAX_BINARY_PACKETS_PER_SOCKET = 800;
+const BINARY_BYTE_WINDOW_MS = 10_000;
+const MAX_BINARY_BYTES_PER_SOCKET = 1024 * 1024;
+const MAX_BINARY_PACKET_BYTES = 1200;
+const MAX_RECIPIENT_BUFFERED_BYTES = 256 * 1024;
 const TURN_WINDOW_MS = 60_000;
 const MAX_TURN_REQUESTS_PER_IP = 30;
 const ROOM_ID_PATTERN = /^[0-9a-f]{64}$/;
@@ -31,6 +37,10 @@ interface PeerSocket extends WebSocket {
   isAlive: boolean;
   messageWindowStart: number;
   messageCount: number;
+  binaryPacketWindowStart: number;
+  binaryPacketCount: number;
+  binaryByteWindowStart: number;
+  binaryByteCount: number;
 }
 
 interface RoomRecord {
@@ -295,6 +305,16 @@ function readJsonObject(
   }
 }
 
+function rawDataByteLength(data: WebSocket.RawData): number {
+  return typeof data === "string"
+    ? Buffer.byteLength(data, "utf8")
+    : Buffer.isBuffer(data)
+      ? data.byteLength
+      : data instanceof ArrayBuffer
+        ? data.byteLength
+        : data.reduce((total, chunk) => total + chunk.byteLength, 0);
+}
+
 function parseAllowedOrigins(origins: string[] | undefined): Set<string> {
   return new Set(
     (origins ?? []).map((origin) => origin.trim()).filter(Boolean),
@@ -460,19 +480,60 @@ export function attachWanSignaling(
     peer.isAlive = true;
     peer.messageWindowStart = now();
     peer.messageCount = 0;
+    peer.binaryPacketWindowStart = now();
+    peer.binaryPacketCount = 0;
+    peer.binaryByteWindowStart = now();
+    peer.binaryByteCount = 0;
     peer.on("pong", () => {
       peer.isAlive = true;
     });
     peer.on("message", (data, isBinary) => {
-      const byteLength =
-        typeof data === "string"
-          ? Buffer.byteLength(data, "utf8")
-          : Buffer.isBuffer(data)
-            ? data.byteLength
-            : data instanceof ArrayBuffer
-              ? data.byteLength
-              : data.reduce((total, chunk) => total + chunk.byteLength, 0);
-      if (isBinary || byteLength > MAX_MESSAGE_BYTES) {
+      const byteLength = rawDataByteLength(data);
+      if (isBinary) {
+        if (!peer.roomId || !peer.peerId || registry.peers(peer.roomId)?.get(peer.peerId) !== peer) {
+          peer.close(1008, "join_required");
+          return;
+        }
+        if (byteLength < 1) {
+          peer.close(1008, "invalid_packet");
+          return;
+        }
+        if (byteLength > MAX_BINARY_PACKET_BYTES) {
+          peer.close(1009, "packet_too_large");
+          return;
+        }
+
+        const current = now();
+        if (current - peer.binaryPacketWindowStart >= BINARY_PACKET_WINDOW_MS) {
+          peer.binaryPacketWindowStart = current;
+          peer.binaryPacketCount = 0;
+        }
+        if (current - peer.binaryByteWindowStart >= BINARY_BYTE_WINDOW_MS) {
+          peer.binaryByteWindowStart = current;
+          peer.binaryByteCount = 0;
+        }
+        if (
+          peer.binaryPacketCount >= MAX_BINARY_PACKETS_PER_SOCKET ||
+          peer.binaryByteCount + byteLength > MAX_BINARY_BYTES_PER_SOCKET
+        ) {
+          peer.close(1008, "rate_limited");
+          return;
+        }
+        peer.binaryPacketCount += 1;
+        peer.binaryByteCount += byteLength;
+
+        for (const recipient of registry.peers(peer.roomId)?.values() ?? []) {
+          if (recipient === peer || recipient.readyState !== WebSocket.OPEN) continue;
+          if (recipient.bufferedAmount + byteLength > MAX_RECIPIENT_BUFFERED_BYTES) {
+            recipient.close(1013, "slow_consumer");
+            continue;
+          }
+          // Forward the raw frame unchanged; binary payloads are never parsed or retained.
+          recipient.send(data, { binary: true });
+        }
+        return;
+      }
+      if (byteLength > MAX_MESSAGE_BYTES) {
         peer.close(1003, "text_json_only");
         return;
       }
@@ -533,6 +594,8 @@ export function attachWanSignaling(
           roomId: message.roomId,
           peerId: message.peerId,
           peers: joined.peers ?? [],
+          relayProtocol: "andirinvox-radio-packet-v1",
+          maxPacketBytes: MAX_BINARY_PACKET_BYTES,
         });
         const notice = JSON.stringify({
           type: "peer-joined",

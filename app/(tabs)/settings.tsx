@@ -7,7 +7,7 @@ import QRCode from "react-native-qrcode-svg";
 import { Eyebrow, Panel, PrimaryButton, Screen, ScreenTitle, Toast } from "@/components/vox/ui";
 import { FieldTopBar, InfoModal } from "@/components/vox/field-chrome";
 import { Vox } from "@/constants/vox-theme";
-import { hasAvailableWebRtcTransport, NETWORK_MODES, parseSharedChannelConfig, requiresEncryption, requiresWebRtc, serializeSharedChannelConfig, type NetworkMode } from "@/lib/network-mode";
+import { hasAvailableWanRelayTransport, NETWORK_MODES, parseSharedChannelConfig, requiresEncryption, requiresWanRelay, serializeSharedChannelConfig, type NetworkMode } from "@/lib/network-mode";
 import { generateCommonKey, getCommonKeyByteLength, MIN_COMMON_KEY_BYTES } from "@/lib/radio-key";
 import { isValidMulticastAddress, useRadio } from "@/lib/radio-context";
 import { getNativeRadio } from "@/lib/vox-radio";
@@ -45,7 +45,7 @@ export default function SettingsScreen() {
 }
 
 function SettingsForm({ radio }: { radio: ReturnType<typeof useRadio> }) {
-  const { settings, channelSecret, saveSettings, connected, localReady, nativeAvailable, connectionMode, connect, disconnect, toast, dismissToast, showToast, stations, pttState } = radio;
+  const { settings, channelSecret, saveSettings, connected, localReady, connectionDetail, wifiStatus, nativeAvailable, connectionMode, connect, disconnect, toast, dismissToast, showToast, stations, pttState } = radio;
   const [alias, setAlias] = useState(settings.alias);
   const [stationId, setStationId] = useState(settings.stationId);
   const [group, setGroup] = useState(settings.group);
@@ -123,7 +123,7 @@ function SettingsForm({ radio }: { radio: ReturnType<typeof useRadio> }) {
         : `${secretByteLength} bayt yeterli; bu telefona kaydetmeniz gerekiyor.`;
   const groupValid = isValidMulticastAddress(group);
   const portNumber = Number(port);
-  const webRtcAvailable = hasAvailableWebRtcTransport(getNativeRadio());
+  const wanRelayAvailable = hasAvailableWanRelayTransport(getNativeRadio());
   const shareCode = useMemo(() => serializeSharedChannelConfig({
     group,
     port: portNumber,
@@ -202,21 +202,49 @@ function SettingsForm({ radio }: { radio: ReturnType<typeof useRadio> }) {
     }
   };
 
+  const openAppSettings = async () => {
+    try { await Linking.openSettings(); }
+    catch { showToast("Uygulama ayarları açılamadı. Android Ayarlar > Uygulamalar > Andırın VOX bölümünü açın."); }
+  };
+
+  const networkTypeLabel = !wifiStatus ? "Bilinmiyor" : ({ WIFI: "Wi‑Fi", MOBILE: "Mobil veri", VPN: "VPN", ETHERNET: "Ethernet", OTHER: "Diğer ağ", NONE: "Ağ yok", UNKNOWN: "Bilinmiyor" } as const)[wifiStatus.networkType];
+  const internetLabel = !wifiStatus ? "Durum alınamadı" : wifiStatus.internetValidated ? "İnternet erişimi doğrulandı" : "İnternet bağlantısı yok";
+  const radioLinkLabel = !connected ? "Oturum kapalı" : connectionMode === "demo" ? "Önizleme · ağ bağlantısı yok" : settings.networkMode === "WAN" && localReady ? "İnternet üzerinden bağlı" : settings.networkMode === "LAN" && localReady ? "LAN taşıması hazır" : /yeniden bağlanıyor|ağ değişti/i.test(connectionDetail) ? "Yeniden bağlanıyor" : connectionDetail || "Eş istasyonu bekleniyor";
+  const dataSaverLabel = !wifiStatus ? "Bilinmiyor" : !wifiStatus.dataSaverEnabled ? "Kapalı / uygulama kısıtlı değil" : wifiStatus.dataSaverWhitelisted ? "Açık · bu uygulama istisnalı" : "Açık · arka plan verisini kısıtlayabilir";
+
   return (
     <Screen>
       <KeyboardAvoidingView style={{ flex: 1 }} behavior={Platform.OS === "ios" ? "padding" : undefined}>
         <ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={styles.scrollContent} keyboardShouldPersistTaps="handled">
-          <FieldTopBar callSign={stationId} channel={channel} connected={connectionMode === "native" ? connected && localReady : connected} mode={connectionMode} state={pttState} infoTitle="Ağ bilgisi" infoItems={["Oturum açık olması yalnızca bu telefondaki yerel servisi gösterir; eş keşfi ayrı durumdur.", "Multicast ve AP isolation durumu cihazdan doğrulanmıyor.", "Eş sayısı eksik olabilir; hotspot veya yönlendirici multicast'i engelleyebilir."]} />
-          <ScreenTitle title="Ayarlar" subtitle="İstasyon · LAN · güvenlik" icon="options-outline" />
+          <FieldTopBar callSign={stationId} channel={channel} connected={connectionMode === "native" ? connected && localReady : connected} mode={connectionMode} state={pttState} infoTitle="Ağ bilgisi" infoItems={["WAN modunda eşler aynı Wi‑Fi ağına bağlı olmak zorunda değildir; WSS internet rölesi kullanılır.", "LAN ve hibrit modun yerel ayağı UDP multicast kullanır.", "İnternet rölesi için güncel backend capability'si ve gerçek eş bağlantısı gerekir."]} />
+          <ScreenTitle title="Ayarlar" subtitle="İstasyon · internet · güvenlik" icon="options-outline" />
 
           <View style={styles.runtimeBanner}>
             <View style={[styles.runtimeDot, nativeAvailable && styles.runtimeDotOn]} />
             <View style={{ flex: 1 }}>
-              <Text style={styles.runtimeTitle}>{nativeAvailable ? "Yerel modül hazır" : "Önizleme ortamı"}</Text>
-              <Text style={styles.runtimeSub}>{nativeAvailable ? "LAN için özel native build gerekir." : "Web/Expo Go gerçek UDP veya arka plan PTT sunmaz."}</Text>
+              <Text style={styles.runtimeTitle}>{nativeAvailable ? "Native radyo modülü mevcut" : "Önizleme ortamı"}</Text>
+              <Text style={styles.runtimeSub}>{nativeAvailable ? "WAN rölesi ve LAN taşıması Android native build içinde bulunur." : "Web/Expo Go gerçek ağ veya arka plan PTT sunmaz."}</Text>
             </View>
-            <Text style={styles.runtimeTag}>{connectionMode === "native" ? "LAN" : connectionMode === "demo" ? "DEMO" : "KAPALI"}</Text>
+            <Text style={styles.runtimeTag}>{connectionMode === "native" ? settings.networkMode : connectionMode === "demo" ? "DEMO" : "KAPALI"}</Text>
           </View>
+
+          <Panel style={styles.panel}>
+            <View style={styles.panelHeader}><View><Eyebrow>ANDROID AĞ DURUMU</Eyebrow><Text style={styles.panelTitle}>İnternet ve veri kısıtları</Text></View><Ionicons name="cellular-outline" size={22} color={Vox.cyan} /></View>
+            <View style={styles.diagnosticBox}>
+              <DiagnosticRow label="Ağ türü" value={networkTypeLabel} />
+              <DiagnosticRow label="İnternet" value={internetLabel} />
+              <DiagnosticRow label="Radyo yolu" value={radioLinkLabel} />
+              <DiagnosticRow label="Ölçümlü bağlantı" value={wifiStatus?.metered ? "Evet · mobil veri ücreti olabilir" : wifiStatus ? "Hayır / ölçümlü değil" : "Bilinmiyor"} />
+              <DiagnosticRow label="Data Saver" value={dataSaverLabel} />
+              <DiagnosticRow label="Arka plan" value={!wifiStatus ? "Bilinmiyor" : wifiStatus.backgroundRestricted ? "Kısıt bildirildi" : "Kısıt bildirilmiyor"} />
+            </View>
+            {wifiStatus && (wifiStatus.dataSaverEnabled && !wifiStatus.dataSaverWhitelisted || wifiStatus.backgroundRestricted) ? <Text style={styles.validation}>Android veri tasarrufu veya arka plan kısıtı, ekran kapalıyken yeniden bağlanmayı/iletişimi geciktirebilir. Üreticiye özel pil yönetimi ayrıca etkili olabilir.</Text> : null}
+            <Text style={styles.helper}>Ağ geçişinde WSS oturumu otomatik yeniden bağlanmayı dener. Durum bilgisi Android’in bildirdiği ağla sınırlıdır; operatör, OEM veya uygulama bazlı engellerin tümü tespit edilemeyebilir.</Text>
+            <View style={styles.networkActionRow}>
+              <Pressable accessibilityRole="button" onPress={openAppSettings} style={styles.networkAction}><Ionicons name="settings-outline" size={16} color={Vox.cyan} /><Text style={styles.networkActionText}>UYGULAMA AYARLARI</Text></Pressable>
+              <Pressable accessibilityRole="button" onPress={() => void openNetworkSettings("wifi")} style={styles.networkAction}><Ionicons name="wifi-outline" size={16} color={Vox.cyan} /><Text style={styles.networkActionText}>AĞ AYARLARI</Text></Pressable>
+            </View>
+          </Panel>
 
           <Panel style={styles.panel}>
             <View style={styles.panelHeader}><View><Eyebrow>İSTASYON</Eyebrow><Text style={styles.panelTitle}>Çağrı kimliği</Text></View><Ionicons name="person-circle-outline" size={23} color={Vox.cyan} /></View>
@@ -230,7 +258,7 @@ function SettingsForm({ radio }: { radio: ReturnType<typeof useRadio> }) {
             <View accessibilityRole="radiogroup" accessibilityLabel="Ağ modu" style={styles.networkModeRow}>
               {NETWORK_MODES.map((mode) => <Pressable key={mode} accessibilityRole="radio" accessibilityState={{ selected: networkMode === mode, disabled: locked }} disabled={locked} onPress={() => handleNetworkModeChange(mode)} style={[styles.networkModeButton, networkMode === mode && styles.networkModeButtonSelected, locked && styles.disabled]}><Text style={[styles.networkModeText, networkMode === mode && styles.networkModeTextSelected]}>{mode}</Text></Pressable>)}
             </View>
-            <Text style={styles.helper}>{networkMode === "LAN" ? "Aynı yerel Wi‑Fi veya hotspot üzerinden UDP multicast." : networkMode === "WAN" ? "İnternet üzerinden iletişim için WebRTC native taşıması gerekir." : "Yerel LAN ve internet arasında geçiş için native WebRTC taşıması gerekir."}</Text>
+            <Text style={styles.helper}>{networkMode === "LAN" ? "Yerel UDP multicast alternatifi; iki telefon aynı yerel ağa bağlı olmalıdır." : networkMode === "WAN" ? "Varsayılan mod · iki telefon farklı Wi‑Fi/mobil ağlarda olsa da internet üzerinden WSS rölesi kullanır." : "İnternet rölesi ve yerel multicast'i birlikte dener; kullanılabilir yol değişince diğerine geçer."}</Text>
             {networkMode === "LAN" ? <>
             <View style={styles.networkGuide}>
               <Text style={styles.networkGuideTitle}>Wi‑Fi veya telefon erişim noktası</Text>
@@ -271,18 +299,20 @@ function SettingsForm({ radio }: { radio: ReturnType<typeof useRadio> }) {
             <Field label="UDP PORTU" value={port} onChangeText={(value) => setPort(value.replace(/[^0-9]/g, "").slice(0, 5))} placeholder="42190" keyboardType="numeric" editable={!locked} />
             </> : <View style={[styles.networkGuide, styles.transportUnavailable]}>
               <Ionicons name="information-circle-outline" size={17} color={Vox.amber} />
-              <Text style={styles.transportUnavailableTitle}>{webRtcAvailable ? "WebRTC bileşeni APK içinde" : "WebRTC taşıması kullanılamıyor"}</Text>
-              <Text style={styles.helper}>{webRtcAvailable ? "Bu, yalnızca bileşenin pakette bulunduğunu gösterir. Cihazdaki native motor WAN oturumu başlatılırken açılır; bağlantı/cihaz uyumluluğu garantisi değildir." : "Bu uygulama derlemesinde WebRTC Java bileşeni bulunamadı. WAN oturumu başlatılmaz; demo veya sahte bağlantı kullanılmaz."}</Text>
+              <Text style={styles.transportUnavailableTitle}>{wanRelayAvailable ? "WSS internet rölesi native tarafta mevcut" : "WSS internet rölesi kullanılamıyor"}</Text>
+              <Text style={styles.helper}>{wanRelayAvailable ? "Bu yalnızca uygulamadaki taşıma kodunun varlığını gösterir. Gerçek bağlantı için API adresi, güncel binary relay backend'i ve eş istasyonu gerekir; cihaz/operatör uyumluluğunu garanti etmez." : "Bu uygulama derlemesinde WSS röle API'si yok. WAN hazır gösterilmez; güncel native build gerekir."}</Text>
             </View>}
             <View style={styles.fieldWrap}>
               <Text style={styles.fieldLabel}>KANAL</Text>
               <View style={styles.channels}>{[1, 2, 3, 4, 5, 6, 7, 8].map((item) => <Pressable key={item} disabled={locked} onPress={() => setChannel(item)} style={[styles.channelChip, channel === item && styles.channelChipSelected, locked && styles.disabled]}><Text style={[styles.channelChipText, channel === item && styles.channelChipTextSelected]}>{String(item).padStart(2, "0")}</Text></Pressable>)}</View>
             </View>
             <View style={styles.diagnosticBox}>
-              <DiagnosticRow label="Multicast" value="Doğrulanmadı" />
-              <DiagnosticRow label="AP isolation" value="Doğrulanmadı" />
-              <DiagnosticRow label="Görülen eş" value={connectionMode === "native" && connected ? localReady ? stations.length > 0 ? `${stations.length} · bulundu` : "Eş aranıyor" : "Servis başlatılıyor" : nativeAvailable ? "Oturum kapalı" : "Özel Android build gerekli"} />
-              <Text style={styles.helper}>Eş görünmüyorsa iki telefondaki anahtar, grup, port, kanal ve AES kipini karşılaştırın. Multicast/AP yalıtımı otomatik doğrulanamaz.</Text>
+              {networkMode !== "WAN" ? <>
+                <DiagnosticRow label="Multicast" value="Otomatik doğrulanamıyor" />
+                <DiagnosticRow label="AP isolation" value="Otomatik doğrulanamıyor" />
+              </> : null}
+              <DiagnosticRow label={networkMode === "LAN" ? "LAN eşleri" : networkMode === "HYBRID" ? "Hibrit eş yolu" : "WAN eşleri"} value={connected && connectionMode === "native" ? stations.length > 0 ? `${stations.length} doğrulanmış aktif eş` : connectionDetail || (localReady ? "Eş aranıyor" : "Bağlanıyor") : nativeAvailable ? "Oturum kapalı" : "Özel Android build gerekli"} />
+              <Text style={styles.helper}>{networkMode === "LAN" ? "LAN eşleşmesi için iki telefondaki multicast grubu, port, kanal ve HMAC anahtarı aynı olmalı. Multicast/AP yalıtımı cihazdan otomatik doğrulanamaz." : networkMode === "WAN" ? "WAN eşleri aynı Wi‑Fi ağında olmak zorunda değildir. İki telefon aynı kanal/anahtarla güncel WSS röle backend'ine bağlanmalıdır." : "Hibrit mod yerel multicast ve WSS internet rölesini dener; gerçek eş/taşıma durumu cihazda doğrulanmalıdır."}</Text>
             </View>
           </Panel>
 
@@ -313,13 +343,13 @@ function SettingsForm({ radio }: { radio: ReturnType<typeof useRadio> }) {
             <Text style={styles.fieldLabel}>KODU YAPIŞTIRARAK İÇE AKTAR</Text>
             <TextInput value={importText} onChangeText={setImportText} editable={!locked} multiline placeholder="JSON kodunu buraya yapıştırın" placeholderTextColor={Vox.dim} autoCapitalize="none" autoCorrect={false} style={[styles.importInput, locked && styles.disabled]} />
             <CompactButton label="Doğrula ve yükle" icon="download-outline" onPress={handleImport} disabled={locked || !importText.trim()} />
-            <Text style={styles.helper}>İçe aktarma yalnızca formu doldurur; ikinci telefonda ayrıca kaydedin. İki telefonda aynı Wi‑Fi/hotspot, grup, port, kanal, anahtar ve AES-GCM kipi olmalıdır.</Text>
+            <Text style={styles.helper}>İçe aktarma yalnızca formu doldurur; ikinci telefonda ayrıca kaydedin. WAN’da aynı Wi‑Fi gerekmez; iki telefonda kanal, anahtar ve AES-GCM kipi aynı olmalıdır. LAN için aynı yerel ağ şarttır.</Text>
           </Panel>
 
           <PrimaryButton title={saving ? "KAYDEDİLİYOR…" : "AYARLARI GÜVENLİ KAYDET"} onPress={() => void handleSave()} icon="save-outline" loading={saving} disabled={locked} />
           <Pressable accessibilityRole="button" onPress={() => void (connected ? disconnect() : connect())} style={[styles.sessionButton, connected && styles.sessionButtonOn]}>
             <Ionicons name={connected ? "power" : "radio-outline"} size={17} color={connected ? Vox.coral : Vox.cyan} />
-            <Text style={[styles.sessionButtonText, connected && { color: Vox.coral }]}>{connected ? "OTURUMU KAPAT" : requiresWebRtc(networkMode) && !webRtcAvailable ? "WEBRTC TAŞIMASI GEREKLİ" : nativeAvailable ? "RADYO OTURUMUNU BAŞLAT" : networkMode === "LAN" ? "ÖNİZLEMEYİ BAŞLAT" : "WAN OTURUMU BAŞLAT"}</Text>
+            <Text style={[styles.sessionButtonText, connected && { color: Vox.coral }]}>{connected ? "OTURUMU KAPAT" : requiresWanRelay(networkMode) && !wanRelayAvailable && networkMode === "WAN" ? "WAN RÖLESİ GEREKLİ" : nativeAvailable ? "RADYO OTURUMUNU BAŞLAT" : networkMode === "LAN" ? "ÖNİZLEMEYİ BAŞLAT" : "WAN OTURUMU BAŞLAT"}</Text>
           </Pressable>
           <Text style={styles.buildFoot}>Andırın VOX · prototip. Saha doğrulaması olmadan kritik iletişimde kullanmayın.</Text>
         </ScrollView>

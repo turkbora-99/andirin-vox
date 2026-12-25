@@ -12,6 +12,7 @@ type Props = {
   connected: boolean;
   localReady: boolean;
   connectionMode: "disconnected" | "native" | "demo";
+  networkMode: "LAN" | "WAN" | "HYBRID";
   wifiStatus: WifiStatus | null;
   compact?: boolean;
 };
@@ -26,20 +27,26 @@ function formatLastSeen(timestamp: number, now: number) {
 
 function getNetworkLabel(status: WifiStatus | null) {
   if (!status) return "AĞ DURUMU BİLİNMİYOR";
-  if (status.hotspotActive) return "BU TELEFON HOTSPOT AÇIK";
-  if (status.wifiConnected) return "WI‑FI AĞI ALGILANDI";
-  return "WI‑FI / HOTSPOT ALGILANMADI";
+  if (!status.internetValidated) return "İNTERNET BAĞLANTISI YOK";
+  if (status.networkType === "MOBILE") return `MOBİL VERİ · İNTERNET DOĞRULANDI${status.metered ? " · ÜCRETLİ VERİ OLABİLİR" : ""}`;
+  if (status.networkType === "WIFI") return "WI‑FI · İNTERNET DOĞRULANDI";
+  if (status.networkType === "VPN") return "VPN · İNTERNET DOĞRULANDI";
+  if (status.networkType === "ETHERNET") return "ETHERNET · İNTERNET DOĞRULANDI";
+  return "İNTERNET DOĞRULANDI";
 }
 
-function getSessionLabel({ connected, localReady, connectionMode, wifiStatus, stations }: Props) {
+function getSessionLabel({ connected, localReady, connectionMode, networkMode, wifiStatus, stations }: Props) {
   if (connectionMode === "demo") return "Önizleme · gerçek LAN eşleri gösterilmez.";
   if (connectionMode !== "native" || !connected) {
-    return wifiStatus?.localNetworkAvailable
-      ? "Yerel ağ algılandı; radyo oturumu kapalı."
-      : "Wi‑Fi veya hotspot ağı algılanmıyor; eş aranamaz.";
+    return wifiStatus?.internetValidated
+      ? "İnternet hazır; radyo oturumu kapalı."
+      : "İnternet doğrulanmadı; çevrimiçi eş aranamaz.";
   }
-  if (!localReady) return "Radyo servisi yerel soketi hazırlıyor.";
-  if (stations.length === 0) return "Yerel servis hazır; HMAC doğrulanmış eş bekleniyor.";
+  if (!localReady) {
+    if (networkMode === "LAN") return "LAN taşıması bekleniyor; internet rölesi kullanılmıyor.";
+    return wifiStatus?.internetValidated ? "WAN yeniden bağlanıyor veya doğrulanmış eş bekliyor." : "İnternet bağlantısı yok; ağ geri gelince yeniden bağlanmayı dener.";
+  }
+  if (stations.length === 0) return networkMode === "LAN" ? "LAN taşıması hazır; HMAC doğrulanmış eş bekleniyor." : networkMode === "HYBRID" ? "Hibrit taşıma hazır; doğrulanmış eş bekleniyor." : "İnternet rölesi hazır; HMAC doğrulanmış eş bekleniyor.";
   return "Yalnız doğrulanmış ve güncel heartbeat veren eşler listelenir.";
 }
 
@@ -66,8 +73,8 @@ export function ActiveStations(props: Props) {
       </View>
 
       <View style={styles.networkRow}>
-        <View style={[styles.networkDot, props.wifiStatus?.localNetworkAvailable ? styles.networkDotActive : styles.networkDotInactive]} />
-        <Text style={[styles.networkText, props.wifiStatus?.localNetworkAvailable ? styles.networkTextActive : styles.networkTextInactive]}>
+        <View style={[styles.networkDot, props.wifiStatus?.internetValidated ? styles.networkDotActive : styles.networkDotInactive]} />
+        <Text style={[styles.networkText, props.wifiStatus?.internetValidated ? styles.networkTextActive : styles.networkTextInactive]}>
           {getNetworkLabel(props.wifiStatus)}
         </Text>
         <Text style={styles.separator}>·</Text>
@@ -77,7 +84,7 @@ export function ActiveStations(props: Props) {
       {stations.length === 0 ? (
         <View style={styles.empty}>
           <Ionicons name="scan-outline" size={15} color={Vox.dim} />
-          <Text style={styles.emptyText}>{compact ? "Doğrulanmış aktif cihaz yok" : "Eşler aynı yerel ağda ve aynı HMAC/kanal ayarlarıyla oturum açmalı."}</Text>
+          <Text style={styles.emptyText}>{compact ? "Doğrulanmış aktif cihaz yok" : props.networkMode === "LAN" ? "LAN için aynı yerel ağ gerekir. WAN modunda aynı Wi‑Fi gerekmez; eşler internet rölesine bağlanır." : props.networkMode === "HYBRID" ? "Hibrit mod yerel multicast’i ve internet rölesini dener; aynı Wi‑Fi WAN yolu için şart değildir." : "WAN’da aynı Wi‑Fi gerekmez; iki istasyon aynı kanal/anahtarla internet rölesine katılmalıdır."}</Text>
         </View>
       ) : (
         <ScrollView
