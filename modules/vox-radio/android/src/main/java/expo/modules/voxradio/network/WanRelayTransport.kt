@@ -134,7 +134,7 @@ class WanRelayTransport(
       }
 
       override fun onMessage(socket: WebSocket, text: String) {
-        post { if (webSocket === socket) handleSignal(text) }
+        post { if (webSocket === socket) handleSignal(socket, text) }
       }
 
       override fun onMessage(socket: WebSocket, bytes: ByteString) {
@@ -150,7 +150,20 @@ class WanRelayTransport(
       }
 
       override fun onFailure(socket: WebSocket, error: Throwable, response: Response?) {
-        post { handleSocketFailure(socket, error.message ?: "WAN signaling bağlantısı kesildi") }
+        post {
+          val status = response?.code
+          if (webSocket !== socket || closed.get()) return@post
+          if (status != null && status in 400..499 && status != 408 && status != 429) {
+            val detail = when (status) {
+              401, 403 -> "WAN rölesi erişim isteğini reddetti (HTTP $status); canlı servis erişimini kontrol edin."
+              404 -> "WAN röle uç noktası bulunamadı (HTTP 404); backend sürümü/yayın yolu güncel değil."
+              else -> "WAN röle bağlantısı sunucu tarafından reddedildi (HTTP $status)."
+            }
+            fatal(detail)
+          } else {
+            handleSocketFailure(socket, error.message ?: (status?.let { "WAN signaling HTTP $it" } ?: "WAN signaling bağlantısı kesildi"))
+          }
+        }
       }
 
       override fun onClosed(socket: WebSocket, code: Int, reason: String) {
@@ -160,7 +173,7 @@ class WanRelayTransport(
     webSocket = candidate
   }
 
-  private fun handleSignal(text: String) {
+  private fun handleSignal(socket: WebSocket, text: String) {
     if (closed.get()) return
     try {
       val message = JSONObject(text)
@@ -203,6 +216,7 @@ class WanRelayTransport(
         "error" -> {
           val code = message.optString("error", "signaling_error")
           if (code == "room_full") fatal("WAN kanalı dolu; başka bir kanala geçin")
+          else if (code == "peer_exists") handleSocketFailure(socket, "WAN eski bağlantının kapanmasını bekliyor; otomatik tekrar denenecek")
           else fatal("WAN oda katılımı reddedildi ($code)")
         }
       }

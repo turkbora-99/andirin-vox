@@ -8,6 +8,7 @@ import android.app.Service
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.media.AudioAttributes
+import android.media.AudioDeviceInfo
 import android.media.AudioFocusRequest
 import android.media.AudioFormat
 import android.media.AudioManager
@@ -30,6 +31,7 @@ import expo.modules.voxradio.R
 import expo.modules.voxradio.RadioEventHub
 import expo.modules.voxradio.RadioRuntimeState
 import expo.modules.voxradio.audio.OpusCodec
+import expo.modules.voxradio.audio.PcmFrameAccumulator
 import expo.modules.voxradio.audio.PassThroughOpusCodec
 import expo.modules.voxradio.audio.WanOpusCodec
 import expo.modules.voxradio.network.EncodedPacketJitterBuffer
@@ -92,6 +94,7 @@ class PttForegroundService : Service() {
 
   private val serviceExecutor = Executors.newSingleThreadExecutor { r -> Thread(r, "andirinvox-ptt-service") }
   private val heartbeatExecutor: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor { r -> Thread(r, "andirinvox-lease") }
+  private val audioExecutor: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor { r -> Thread(r, "andirinvox-audio-playout") }
   private val sequences = FrameType.values().associateWith { AtomicLong(0) }
   private val replayGuard = PacketReplayGuard()
   private val stations = linkedMapOf<String, StationPresence>()
@@ -140,6 +143,9 @@ class PttForegroundService : Service() {
   private var focusListener: AudioManager.OnAudioFocusChangeListener? = null
   private var legacyFocusListener: AudioManager.OnAudioFocusChangeListener? = null
   private var audioModeToRestore: Int? = null
+  private var previousCommunicationDevice: AudioDeviceInfo? = null
+  private var previousSpeakerphoneState: Boolean? = null
+  private var communicationRouteConfigured = false
   private var aec: AcousticEchoCanceler? = null
   private var ns: NoiseSuppressor? = null
   private var agc: AutomaticGainControl? = null
@@ -437,9 +443,7 @@ class PttForegroundService : Service() {
     }
     try {
       acquireAudioFocus()
-      val audioManager = getSystemService(AUDIO_SERVICE) as AudioManager
-      audioModeToRestore = audioManager.mode
-      audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
+      ensureCommunicationAudioRoute()
       val record = createAudioRecord()
       audioRecord = record
       record.startRecording()
@@ -497,15 +501,19 @@ class PttForegroundService : Service() {
 
   private fun startCapture(record: AudioRecord) {
     val frameBytes = PassThroughOpusCodec.FRAME_BYTES
+    val frameAccumulator = PcmFrameAccumulator(frameBytes)
     captureThread = Thread({
       val input = ByteArray(frameBytes)
       while (transmitting && !Thread.currentThread().isInterrupted) {
         try {
           val read = record.read(input, 0, input.size, AudioRecord.READ_BLOCKING)
           if (read > 0 && transmitting) {
-            val frame = if (read == frameBytes) input.copyOf() else ByteArray(frameBytes).also { input.copyInto(it, endIndex = read.coerceAtMost(frameBytes)) }
-            emitAudioLevel(frame)
-            sendFrame(FrameType.AUDIO, frame)
+            frameAccumulator.append(input, read).forEach { frame ->
+              if (transmitting) {
+                emitAudioLevel(frame)
+                sendFrame(FrameType.AUDIO, frame)
+              }
+            }
           } else if (read < 0) {
             postService { if (transmitting) endTransmit("ERROR") }
             break
@@ -526,8 +534,10 @@ class PttForegroundService : Service() {
     if (nextState != "RECEIVING") pttStateMachine?.endTransmit()
     releaseCapture()
     releaseAudioEffects()
-    releaseAudioFocus()
-    restoreAudioMode()
+    if (audioTrack == null) {
+      releaseAudioFocus()
+      restoreAudioMode()
+    }
     if (activeSpeakerId == senderId) {
       activeSpeakerId = null
       activeSpeakerName = null
@@ -560,6 +570,8 @@ class PttForegroundService : Service() {
   private fun startPlayback() {
     if (playoutTask != null) return
     try {
+      acquireAudioFocus()
+      ensureCommunicationAudioRoute()
       val sampleRate = PassThroughOpusCodec.SAMPLE_RATE
       val minimum = AudioTrack.getMinBufferSize(sampleRate, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT)
       if (minimum <= 0) throw IllegalStateException("Cihaz ses çalma formatını desteklemiyor")
@@ -583,7 +595,7 @@ class PttForegroundService : Service() {
       if (track.state != AudioTrack.STATE_INITIALIZED) { track.release(); throw IllegalStateException("AudioTrack başlatılamadı") }
       audioTrack = track
       track.play()
-      playoutTask = heartbeatExecutor.scheduleAtFixedRate({
+      playoutTask = audioExecutor.scheduleAtFixedRate({
         try {
           val (_, packet) = (if (networkMode == "LAN") jitter.poll() else encodedJitter.poll())
             ?: return@scheduleAtFixedRate
@@ -595,7 +607,12 @@ class PttForegroundService : Service() {
             networkMode == "LAN" -> packet
             else -> codec.decode(packet)
           }
-          track.write(pcm, 0, pcm.size, AudioTrack.WRITE_BLOCKING)
+          var offset = 0
+          while (offset < pcm.size) {
+            val written = track.write(pcm, offset, pcm.size - offset, AudioTrack.WRITE_BLOCKING)
+            if (written <= 0) throw IllegalStateException("Ses çıkışına PCM frame yazılamadı")
+            offset += written
+          }
         } catch (_: Exception) {
           // Playout is best-effort; lease timeout or END closes the track below.
         }
@@ -615,6 +632,10 @@ class PttForegroundService : Service() {
     audioTrack = null
     try { if (track?.playState == AudioTrack.PLAYSTATE_PLAYING) track.stop() } catch (_: Exception) { }
     try { track?.release() } catch (_: Exception) { }
+    if (!transmitting) {
+      releaseAudioFocus()
+      restoreAudioMode()
+    }
   }
 
   private fun handleDatagram(bytes: ByteArray, source: PacketTransport) {
@@ -658,6 +679,7 @@ class PttForegroundService : Service() {
           startPlayback()
           if (!running) return
         }
+        if (audioTrack == null) startPlayback()
         when (networkMode) {
           "LAN" -> jitter.offer(packet.sequence, packet.payload)
           "WAN" -> encodedJitter.offer(packet.sequence, packet.payload)
@@ -868,9 +890,12 @@ class PttForegroundService : Service() {
   }
 
   private fun acquireAudioFocus() {
+    if (focusRequest != null || legacyFocusListener != null) return
     val manager = getSystemService(AUDIO_SERVICE) as AudioManager
     val listener = AudioManager.OnAudioFocusChangeListener { change ->
-      if (change <= AudioManager.AUDIOFOCUS_LOSS) postService { endTransmit("IDLE") }
+      if (change <= AudioManager.AUDIOFOCUS_LOSS) postService {
+        if (transmitting) endTransmit("IDLE") else if (audioTrack != null) stopPlayback()
+      }
     }
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
       val request = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE)
@@ -908,9 +933,60 @@ class PttForegroundService : Service() {
   }
 
   private fun restoreAudioMode() {
-    val previousMode = audioModeToRestore ?: return
+    if (transmitting || audioTrack != null) return
+    if (!communicationRouteConfigured && audioModeToRestore == null) return
+    val manager = getSystemService(AUDIO_SERVICE) as AudioManager
+    try {
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+        val previous = previousCommunicationDevice
+        if (previous != null && manager.availableCommunicationDevices.any { it.id == previous.id }) {
+          manager.setCommunicationDevice(previous)
+        }
+        else manager.clearCommunicationDevice()
+      } else {
+        previousSpeakerphoneState?.let { manager.isSpeakerphoneOn = it }
+      }
+    } catch (_: Exception) { }
+    previousCommunicationDevice = null
+    previousSpeakerphoneState = null
+    communicationRouteConfigured = false
+    val previousMode = audioModeToRestore
     audioModeToRestore = null
-    try { (getSystemService(AUDIO_SERVICE) as AudioManager).mode = previousMode } catch (_: Exception) { }
+    if (previousMode != null) try { manager.mode = previousMode } catch (_: Exception) { }
+  }
+
+  private fun ensureCommunicationAudioRoute() {
+    if (communicationRouteConfigured) return
+    val manager = getSystemService(AUDIO_SERVICE) as AudioManager
+    if (audioModeToRestore == null) audioModeToRestore = manager.mode
+    manager.mode = AudioManager.MODE_IN_COMMUNICATION
+    try {
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+        previousCommunicationDevice = manager.communicationDevice
+        val outputs = manager.availableCommunicationDevices
+        val headsetTypes = setOf(
+          AudioDeviceInfo.TYPE_BLUETOOTH_SCO,
+          AudioDeviceInfo.TYPE_BLE_HEADSET,
+          AudioDeviceInfo.TYPE_WIRED_HEADSET,
+          AudioDeviceInfo.TYPE_WIRED_HEADPHONES,
+          AudioDeviceInfo.TYPE_USB_HEADSET,
+        )
+        val selected = outputs.firstOrNull { it.type in headsetTypes }
+          ?: outputs.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
+          ?: outputs.firstOrNull()
+        if (selected != null) manager.setCommunicationDevice(selected)
+      } else {
+        previousSpeakerphoneState = manager.isSpeakerphoneOn
+        val externalRoutePresent = manager.getDevices(AudioManager.GET_DEVICES_OUTPUTS).any {
+          it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+            it.type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
+            it.type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES ||
+            it.type == AudioDeviceInfo.TYPE_USB_HEADSET
+        }
+        if (!externalRoutePresent) manager.isSpeakerphoneOn = true
+      }
+    } catch (_: Exception) { }
+    communicationRouteConfigured = true
   }
 
   private fun postService(action: () -> Unit) {
@@ -1066,6 +1142,7 @@ class PttForegroundService : Service() {
     running = false
     releaseResources()
     try { heartbeatExecutor.shutdownNow() } catch (_: Exception) { }
+    try { audioExecutor.shutdownNow() } catch (_: Exception) { }
     try { serviceExecutor.shutdownNow() } catch (_: Exception) { }
     super.onDestroy()
   }
