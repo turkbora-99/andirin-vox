@@ -2,7 +2,6 @@ package expo.modules.voxradio.network
 
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
-import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 
@@ -20,7 +19,7 @@ class EncodedPacketJitterBufferTest {
     assertEquals(10L to shortFrame.toList(), buffer.poll()?.let { it.first to it.second?.toList() })
     assertEquals(11L to listOf<Byte>(8, 9), buffer.poll()?.let { it.first to it.second?.toList() })
     assertEquals(12L to longFrame.toList(), buffer.poll()?.let { it.first to it.second?.toList() })
-    assertNull(buffer.poll())
+    assertEquals(13L to null, buffer.poll()?.let { it.first to it.second?.toList() })
   }
 
   @Test

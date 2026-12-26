@@ -45,6 +45,6 @@ class PcmFrameAccumulatorTest {
     accumulator.reset()
 
     assertEquals(0, accumulator.append(byteArrayOf(3, 4), 2).size)
-    assertArrayEquals(byteArrayOf(5, 6, 7, 8), accumulator.append(byteArrayOf(5, 6, 7, 8), 4).single())
+    assertArrayEquals(byteArrayOf(3, 4, 5, 6), accumulator.append(byteArrayOf(5, 6), 2).single())
   }
 }
