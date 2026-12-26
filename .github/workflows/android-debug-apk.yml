@@ -74,8 +74,12 @@ jobs:
       - name: Verify standalone JavaScript bundle configuration
         run: |
           grep -Eq '^[[:space:]]*debuggableVariants[[:space:]]*=[[:space:]]*\[\][[:space:]]*$' android/app/build.gradle
-          grep -Eq 'versionCode 107' android/app/build.gradle
-          grep -Eq 'versionName "1\.0\.7"' android/app/build.gradle
+          grep -Eq 'versionCode 108' android/app/build.gradle
+          grep -Eq 'versionName "1\.0\.8"' android/app/build.gradle
+
+      - name: Run native radio regression tests
+        working-directory: android
+        run: ./gradlew --no-daemon :vox-radio:testDebugUnitTest
 
       - name: Build installable debug APK
         working-directory: android
@@ -89,7 +93,7 @@ jobs:
           test -n "$aapt"
           badging=$("$aapt" dump badging "$apk")
           grep -F "name='space.manus.andirinvox.t067053769148115'" <<< "$badging"
-          grep -F "versionCode='107' versionName='1.0.7'" <<< "$badging"
+          grep -F "versionCode='108' versionName='1.0.8'" <<< "$badging"
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4

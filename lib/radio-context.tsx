@@ -188,9 +188,10 @@ export function RadioProvider({ children }: PropsWithChildren) {
       else if (validPttState(event.state)) setTxStartedAt(null);
       setConnected(event.connected);
       if (event.state === "CONNECTING") setLocalReady(false);
-      if (event.connected && event.state === "IDLE" && (event.detail === "Multicast hazır" || event.detail.startsWith("WAN hazır ·") || event.detail.startsWith("HYBRID ·"))) {
+      const multicastPathReady = event.detail.startsWith("Multicast taşıması açık");
+      if (event.connected && event.state === "IDLE" && (multicastPathReady || event.detail.startsWith("WAN hazır ·") || event.detail.startsWith("HYBRID ·"))) {
         setLocalReady(true);
-        showToast(event.detail === "Multicast hazır" ? "Bu telefonun yerel oturumu hazır; eş telefon bulunduğu anlamına gelmez." : event.detail.startsWith("WAN hazır ·") ? "WAN eş istasyonu ve Opus codec uyumu hazır." : "Hibrit oturumda en az bir taşıma yolu hazır.");
+        showToast(multicastPathReady ? "Yerel multicast yolu açık; doğrulanmış eş bulunana kadar mesaj/PTT gönderilmez." : event.detail.startsWith("WAN hazır ·") ? "WAN rölesinde eş bulundu; radyo istasyonu doğrulanıyor." : "Hibrit taşıma yolu açık; doğrulanmış eş bekleniyor.");
       }
       if (event.state === "ERROR" || !event.connected) {
         setLocalReady(false);
@@ -367,6 +368,7 @@ export function RadioProvider({ children }: PropsWithChildren) {
   const beginTalk = useCallback(() => {
     if (!connected) { showToast("Önce radyo oturumuna bağlanın."); return; }
     if (connectionMode === "native" && !localReady) { showToast("Radyo internet rölesi/eş yolu henüz hazır değil."); return; }
+    if (connectionMode === "native" && stations.length === 0) { showToast("Doğrulanmış aktif eş yok; karşı telefonun aynı oturuma katılmasını bekleyin."); return; }
     void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(() => undefined);
     if (connectionMode === "native" && native) {
       try { native.pressToTalk(); } catch { showToast("PTT başlatılamadı; kanal durumunu kontrol edin."); }
@@ -375,7 +377,7 @@ export function RadioProvider({ children }: PropsWithChildren) {
     if (!machine.current.beginTransmit()) { showToast("Kanal meşgul."); return; }
     setPttState("TRANSMITTING");
     setCurrentSpeaker(settings.alias);
-  }, [connected, connectionMode, localReady, native, settings.alias, showToast]);
+  }, [connected, connectionMode, localReady, native, settings.alias, showToast, stations.length]);
 
   const endTalk = useCallback(() => {
     if (connectionMode === "native" && native) {
@@ -394,6 +396,7 @@ export function RadioProvider({ children }: PropsWithChildren) {
     if (utf8ToBytes(text).length > 512) { showToast("Mesajın UTF-8 boyutu 512 baytı aşıyor; metni kısaltın."); return false; }
     if (!connected) { showToast("Mesaj göndermek için radyo oturumuna bağlanın."); return false; }
     if (connectionMode === "native" && !localReady) { showToast("Radyo taşıması hazır olana kadar mesaj gönderilemez."); return false; }
+    if (connectionMode === "native" && stations.length === 0) { showToast("Doğrulanmış aktif eş yok; mesaj gönderilmedi."); return false; }
     try {
       if (connectionMode === "native" && native && !native.sendText(text)) { showToast("Radyo taşıması hazır değil; mesaj gönderilmedi."); return false; }
       setMessages((list) => [{ id: newMessageId(), senderId: settings.stationId, senderName: settings.alias, text, timestampMs: Date.now(), local: true }, ...list].slice(0, 100));
@@ -403,11 +406,12 @@ export function RadioProvider({ children }: PropsWithChildren) {
       showToast("Mesaj gönderilemedi.");
       return false;
     }
-  }, [connected, connectionMode, localReady, native, settings, showToast]);
+  }, [connected, connectionMode, localReady, native, settings, showToast, stations.length]);
 
   const shareCurrentLocation = useCallback(async () => {
     if (!connected) { showToast("Konum paylaşmak için önce radyo oturumuna bağlanın."); return null; }
     if (connectionMode === "native" && !localReady) { showToast("Radyo taşıması hazır olana kadar konum gönderilemez."); return null; }
+    if (connectionMode === "native" && stations.length === 0) { showToast("Doğrulanmış aktif eş yok; konum gönderilmedi."); return null; }
     try {
       const permission = await Location.requestForegroundPermissionsAsync();
       if (permission.status !== "granted") { showToast("Konum izni verilmedi; konum paylaşılmadı."); return null; }
@@ -432,12 +436,12 @@ export function RadioProvider({ children }: PropsWithChildren) {
       showToast(error instanceof Error ? `Konum alınamadı: ${error.message}` : "Konum alınamadı.");
       return null;
     }
-  }, [connected, connectionMode, localReady, native, settings, showToast]);
+  }, [connected, connectionMode, localReady, native, settings, showToast, stations.length]);
 
   const startLiveLocation = useCallback(async () => {
     if (locationSharing || locationSharingPending) return;
-    if (!connected || connectionMode !== "native" || !localReady) {
-      showToast("Canlı konum için Android radyo oturumunu açıp ağ/eş yolunun hazır olmasını bekleyin.");
+    if (!connected || connectionMode !== "native" || !localReady || stations.length === 0) {
+      showToast("Canlı konum için Android oturumunu açıp doğrulanmış aktif eşin bulunmasını bekleyin.");
       return;
     }
     if (Platform.OS !== "android" || !native) {
@@ -457,7 +461,7 @@ export function RadioProvider({ children }: PropsWithChildren) {
       setLocationSharingPending(false);
       showToast(error instanceof Error ? `Canlı konum başlatılamadı: ${error.message}` : "Canlı konum başlatılamadı.");
     }
-  }, [connected, connectionMode, localReady, locationSharing, locationSharingPending, native, showToast]);
+  }, [connected, connectionMode, localReady, locationSharing, locationSharingPending, native, showToast, stations.length]);
 
   const stopLiveLocation = useCallback(() => {
     if (!native || connectionMode !== "native") {

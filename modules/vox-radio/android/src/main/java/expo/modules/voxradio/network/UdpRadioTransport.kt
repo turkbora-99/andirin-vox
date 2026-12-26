@@ -1,6 +1,10 @@
 package expo.modules.voxradio.network
 
 import android.content.Context
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.os.Build
 import android.net.wifi.WifiManager
 import expo.modules.voxradio.protocol.RadioProtocol
 import java.net.DatagramPacket
@@ -21,6 +25,7 @@ class UdpRadioTransport(
   private val running = AtomicBoolean(false)
   @Volatile private var socket: MulticastSocket? = null
   @Volatile private var group: InetAddress? = null
+  @Volatile private var selectedInterface: NetworkInterface? = null
   private var multicastLock: WifiManager.MulticastLock? = null
 
   @Synchronized
@@ -43,13 +48,10 @@ class UdpRadioTransport(
       created.reuseAddress = true
       created.soTimeout = 250
       created.bind(InetSocketAddress(port))
-      val wifiInterface = findWifiMulticastInterface()
-      if (wifiInterface != null) {
-        created.networkInterface = wifiInterface
-        created.joinGroup(InetSocketAddress(destination, port), wifiInterface)
-      } else {
-        created.joinGroup(destination)
-      }
+      val route = resolveWifiMulticastRoute(created, wifi)
+      selectedInterface = route.networkInterface
+      created.networkInterface = route.networkInterface
+      created.joinGroup(InetSocketAddress(destination, port), route.networkInterface)
       running.set(true)
       Thread(::receiveLoop, "andirinvox-udp-rx").apply { isDaemon = true; start() }
     } catch (error: Exception) {
@@ -59,26 +61,78 @@ class UdpRadioTransport(
     }
   }
 
-  private fun findWifiMulticastInterface(): NetworkInterface? {
-    val interfaces = try {
-      NetworkInterface.getNetworkInterfaces()?.toList().orEmpty()
-    } catch (_: Exception) {
-      emptyList()
+  private data class WifiRoute(val network: Network?, val networkInterface: NetworkInterface)
+
+  private fun resolveWifiMulticastRoute(socket: MulticastSocket, wifi: WifiManager): WifiRoute {
+    val manager = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+    val activeNetwork = try { manager?.activeNetwork } catch (_: Exception) { null }
+    val wifiAddress = try {
+      val ip = wifi.connectionInfo.ipAddress
+      if (ip == 0) null else InetAddress.getByAddress(byteArrayOf(
+        (ip and 0xff).toByte(),
+        (ip shr 8 and 0xff).toByte(),
+        (ip shr 16 and 0xff).toByte(),
+        (ip shr 24 and 0xff).toByte(),
+      ))
+    } catch (_: Exception) { null }
+
+    val routes = mutableListOf<WifiRoute>()
+    val networks = try { manager?.allNetworks?.toList().orEmpty() } catch (_: Exception) { emptyList() }
+    networks.forEach { network ->
+      val isWifi = try {
+        manager?.getNetworkCapabilities(network)?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
+      } catch (_: Exception) { false }
+      if (!isWifi) return@forEach
+      val addresses = try { manager?.getLinkProperties(network)?.linkAddresses.orEmpty() } catch (_: Exception) { emptyList() }
+      addresses.forEach addressLoop@{ linkAddress ->
+        val networkInterface = try { NetworkInterface.getByInetAddress(linkAddress.address) } catch (_: Exception) { null }
+        if (networkInterface == null || !isUsableMulticastInterface(networkInterface)) return@addressLoop
+        if (routes.none { it.network == network && it.networkInterface.name == networkInterface.name }) {
+          routes.add(WifiRoute(network, networkInterface))
+        }
+      }
     }
-    return interfaces
-      .asSequence()
-      .filter { networkInterface ->
-        try { networkInterface.isUp && networkInterface.supportsMulticast() } catch (_: Exception) { false }
+
+    if (routes.isNotEmpty()) {
+      val candidates = routes.map { route ->
+        WifiInterfaceCandidate(
+          networkId = route.network.toString(),
+          interfaceName = route.networkInterface.name,
+          isDefaultNetwork = route.network == activeNetwork,
+          matchesWifiAddress = wifiAddress?.let { address -> interfaceHasAddress(route.networkInterface, address) } == true,
+        )
       }
-      .sortedBy { networkInterface ->
-        val name = networkInterface.name.lowercase()
-        if (name.startsWith("wlan") || name.startsWith("wifi") || name.startsWith("ap")) 0 else 1
-      }
-      .firstOrNull { networkInterface ->
-        val name = networkInterface.name.lowercase()
-        name.startsWith("wlan") || name.startsWith("wifi") || name.startsWith("ap") || name.startsWith("swlan")
-      }
+      val selected = chooseWifiInterfaceCandidate(candidates)
+        ?: throw IllegalStateException("Birden fazla Wi-Fi arayüzü var; etkin yerel ağ güvenle seçilemedi")
+      val route = routes.first { it.network.toString() == selected.networkId && it.networkInterface.name == selected.interfaceName }
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) route.network?.bindSocket(socket)
+      return route
+    }
+
+    // Some local-only hotspot implementations do not expose LinkProperties. Use a name-based
+    // fallback only when exactly one plausible Wi-Fi multicast interface exists.
+    val fallbackInterfaces = try { NetworkInterface.getNetworkInterfaces()?.toList().orEmpty() } catch (_: Exception) { emptyList() }
+    val fallbackCandidates = fallbackInterfaces
+      .filter { isUsableMulticastInterface(it) && hasWifiInterfaceName(it.name) }
+      .map { WifiInterfaceCandidate("fallback", it.name) }
+    val fallback = chooseWifiInterfaceCandidate(fallbackCandidates)
+      ?: throw IllegalStateException("Android etkin Wi-Fi/hotspot multicast arayüzü bulunamadı")
+    val networkInterface = fallbackInterfaces.first { it.name == fallback.interfaceName }
+    return WifiRoute(null, networkInterface)
   }
+
+  private fun isUsableMulticastInterface(networkInterface: NetworkInterface): Boolean = try {
+    networkInterface.isUp && networkInterface.supportsMulticast()
+  } catch (_: Exception) { false }
+
+  private fun hasWifiInterfaceName(name: String): Boolean {
+    val normalized = name.lowercase()
+    return normalized.startsWith("wlan") || normalized.startsWith("wifi") || normalized.startsWith("ap") || normalized.startsWith("swlan")
+  }
+
+  private fun interfaceHasAddress(networkInterface: NetworkInterface, address: InetAddress): Boolean = try {
+    networkInterface.inetAddresses.toList().any { it.address.contentEquals(address.address) }
+  } catch (_: Exception) { false }
 
   override fun send(bytes: ByteArray) {
     require(bytes.size <= RadioProtocol.MAX_PACKET_BYTES) { "UDP frame exceeds maximum datagram size" }
@@ -110,10 +164,15 @@ class UdpRadioTransport(
     running.set(false)
     val address = group
     val opened = socket
+    val interfaceUsed = selectedInterface
     socket = null
     group = null
+    selectedInterface = null
     try {
-      if (opened != null && address != null && !opened.isClosed) opened.leaveGroup(address)
+      if (opened != null && address != null && !opened.isClosed) {
+        if (interfaceUsed != null) opened.leaveGroup(InetSocketAddress(address, port), interfaceUsed)
+        else opened.leaveGroup(address)
+      }
     } catch (_: Exception) {
       // Socket is closed below even if the network dropped during leaveGroup.
     } finally {

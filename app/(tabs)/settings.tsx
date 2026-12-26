@@ -209,14 +209,15 @@ function SettingsForm({ radio }: { radio: ReturnType<typeof useRadio> }) {
 
   const networkTypeLabel = !wifiStatus ? "Bilinmiyor" : ({ WIFI: "Wi‑Fi", MOBILE: "Mobil veri", VPN: "VPN", ETHERNET: "Ethernet", OTHER: "Diğer ağ", NONE: "Ağ yok", UNKNOWN: "Bilinmiyor" } as const)[wifiStatus.networkType];
   const internetLabel = !wifiStatus ? "Durum alınamadı" : wifiStatus.internetValidated ? "İnternet erişimi doğrulandı" : "İnternet bağlantısı yok";
-  const radioLinkLabel = !connected ? "Oturum kapalı" : connectionMode === "demo" ? "Önizleme · ağ bağlantısı yok" : settings.networkMode === "WAN" && localReady ? "İnternet üzerinden bağlı" : settings.networkMode === "LAN" && localReady ? "LAN taşıması hazır" : /yeniden bağlanıyor|ağ değişti/i.test(connectionDetail) ? "Yeniden bağlanıyor" : connectionDetail || "Eş istasyonu bekleniyor";
+  const radioLinkLabel = !connected ? "Oturum kapalı" : connectionMode === "demo" ? "Önizleme · ağ bağlantısı yok" : stations.length > 0 ? settings.networkMode === "WAN" ? `İnternet üzerinden bağlı · ${stations.length} aktif eş` : `${stations.length} doğrulanmış aktif eş` : connectionDetail.startsWith("Multicast taşıması açık") ? "LAN yolu açık · doğrulanmış eş bulunmadı" : connectionDetail.startsWith("WAN hazır ·") ? "WSS eş bulundu · radyo heartbeat doğrulanıyor" : connectionDetail.startsWith("HYBRID ·") ? "Hibrit taşıma açık · doğrulanmış eş bekleniyor" : /yeniden bağlanıyor|ağ değişti/i.test(connectionDetail) ? "Yeniden bağlanıyor" : connectionDetail || "Eş istasyonu bekleniyor";
+  const peerDiagnosticLabel = !connected || connectionMode !== "native" ? nativeAvailable ? "Oturum kapalı" : "Özel Android build gerekli" : stations.length > 0 ? `${stations.length} doğrulanmış aktif eş` : connectionDetail.startsWith("Multicast taşıması açık") ? "Multicast açık · doğrulanmış eş yok" : connectionDetail.startsWith("WAN hazır ·") ? "WSS eşi var · radyo heartbeat bekleniyor" : connectionDetail.startsWith("HYBRID ·") ? "Hibrit taşıma açık · doğrulanmış eş bekleniyor" : connectionDetail || (localReady ? "Doğrulanmış eş aranıyor" : "Bağlanıyor");
   const dataSaverLabel = !wifiStatus ? "Bilinmiyor" : !wifiStatus.dataSaverEnabled ? "Kapalı / uygulama kısıtlı değil" : wifiStatus.dataSaverWhitelisted ? "Açık · bu uygulama istisnalı" : "Açık · arka plan verisini kısıtlayabilir";
 
   return (
     <Screen>
       <KeyboardAvoidingView style={{ flex: 1 }} behavior={Platform.OS === "ios" ? "padding" : undefined}>
         <ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={styles.scrollContent} keyboardShouldPersistTaps="handled">
-          <FieldTopBar callSign={stationId} channel={channel} connected={connectionMode === "native" ? connected && localReady : connected} mode={connectionMode} state={pttState} infoTitle="Ağ bilgisi" infoItems={["WAN modunda eşler aynı Wi‑Fi ağına bağlı olmak zorunda değildir; WSS internet rölesi kullanılır.", "LAN ve hibrit modun yerel ayağı UDP multicast kullanır.", "İnternet rölesi için güncel backend capability'si ve gerçek eş bağlantısı gerekir."]} />
+          <FieldTopBar callSign={stationId} channel={channel} connected={connectionMode === "native" ? connected && stations.length > 0 : connected} mode={connectionMode} state={pttState} infoTitle="Ağ bilgisi" infoItems={["WAN modunda eşler aynı Wi‑Fi ağına bağlı olmak zorunda değildir; WSS internet rölesi kullanılır.", "LAN ve hibrit modun yerel ayağı UDP multicast kullanır.", "Taşımanın açılması tek başına eş bulunduğu anlamına gelmez; yeşil bağlantı için doğrulanmış aktif istasyon gerekir."]} />
           <ScreenTitle title="Ayarlar" subtitle="İstasyon · internet · güvenlik" icon="options-outline" />
 
           <View style={styles.runtimeBanner}>
@@ -311,7 +312,7 @@ function SettingsForm({ radio }: { radio: ReturnType<typeof useRadio> }) {
                 <DiagnosticRow label="Multicast" value="Otomatik doğrulanamıyor" />
                 <DiagnosticRow label="AP isolation" value="Otomatik doğrulanamıyor" />
               </> : null}
-              <DiagnosticRow label={networkMode === "LAN" ? "LAN eşleri" : networkMode === "HYBRID" ? "Hibrit eş yolu" : "WAN eşleri"} value={connected && connectionMode === "native" ? stations.length > 0 ? `${stations.length} doğrulanmış aktif eş` : connectionDetail || (localReady ? "Eş aranıyor" : "Bağlanıyor") : nativeAvailable ? "Oturum kapalı" : "Özel Android build gerekli"} />
+              <DiagnosticRow label={networkMode === "LAN" ? "LAN eşleri" : networkMode === "HYBRID" ? "Hibrit eş yolu" : "WAN eşleri"} value={peerDiagnosticLabel} />
               <Text style={styles.helper}>{networkMode === "LAN" ? "LAN eşleşmesi için iki telefondaki multicast grubu, port, kanal ve HMAC anahtarı aynı olmalı. Multicast/AP yalıtımı cihazdan otomatik doğrulanamaz." : networkMode === "WAN" ? "WAN eşleri aynı Wi‑Fi ağında olmak zorunda değildir. İki telefon aynı kanal/anahtarla güncel WSS röle backend'ine bağlanmalıdır." : "Hibrit mod yerel multicast ve WSS internet rölesini dener; gerçek eş/taşıma durumu cihazda doğrulanmalıdır."}</Text>
             </View>
           </Panel>

@@ -41,7 +41,7 @@ export default function MessagesScreen() {
       <FieldTopBar
         callSign={settings.stationId}
         channel={settings.channel}
-        connected={connected}
+        connected={connectionMode === "native" ? connected && stations.length > 0 : connected}
         mode={connectionMode}
         state={pttState}
         infoTitle="Mesaj güvenliği"

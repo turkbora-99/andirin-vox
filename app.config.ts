@@ -61,7 +61,7 @@ const publicRuntime = {
 const config: ExpoConfig & { logoUrl: string } = {
   name: env.appName,
   slug: env.appSlug,
-  version: "1.0.7",
+  version: "1.0.8",
   logoUrl: "./assets/images/icon.png",
   extra: { ...publicRuntime, logoUrl: env.logoUrl },
   orientation: "portrait",
@@ -89,7 +89,7 @@ const config: ExpoConfig & { logoUrl: string } = {
     },
     predictiveBackGestureEnabled: false,
     package: env.androidPackage,
-    versionCode: 107,
+    versionCode: 108,
     permissions: [
       "INTERNET",
       "ACCESS_NETWORK_STATE",

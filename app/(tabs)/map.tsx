@@ -72,7 +72,7 @@ export default function MapScreen() {
         <FieldTopBar
           callSign={settings.stationId}
           channel={settings.channel}
-          connected={connected}
+          connected={connectionMode === "native" ? connected && stations.length > 0 : connected}
           mode={connectionMode}
           state={pttState}
           infoTitle="SAHA HARİTASI"

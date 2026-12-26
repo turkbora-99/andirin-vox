@@ -172,7 +172,7 @@ export default function RadioScreen() {
         <FieldTopBar
           callSign={settings.stationId}
           channel={settings.channel}
-          connected={connectionMode === "native" ? connected && localReady : connected}
+          connected={connectionMode === "native" ? connected && stations.length > 0 : connected}
           mode={mode}
           state={pttState}
           infoTitle="Telsiz bilgisi"

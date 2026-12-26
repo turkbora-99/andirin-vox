@@ -177,8 +177,10 @@ class WanRelayTransport(
     if (closed.get()) return
     try {
       val message = JSONObject(text)
-      if (message.optString("roomId") != roomIdentity.roomId) return
-      when (message.optString("type")) {
+      val type = message.optString("type")
+      val roomId = if (message.has("roomId")) message.optString("roomId") else null
+      if (!WanRelaySignalGate.shouldProcess(type, roomId, roomIdentity.roomId)) return
+      when (type) {
         "joined" -> {
           if (message.optString("peerId") != peerId || joined) return
           if (message.optString("relayProtocol") != RELAY_PROTOCOL || message.optInt("maxPacketBytes", 0) < MAX_PACKET_BYTES) {

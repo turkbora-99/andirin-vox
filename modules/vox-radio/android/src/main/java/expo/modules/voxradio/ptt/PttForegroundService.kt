@@ -231,6 +231,7 @@ class PttForegroundService : Service() {
   private fun startLiveLocation() {
     if (!running) throw IllegalStateException("Önce radyo oturumunu açın.")
     if (transports.none { it.isReady }) throw IllegalStateException("Ağ taşıması hazır değil; canlı konum başlatılmadı.")
+    if (stations.isEmpty()) throw IllegalStateException("Doğrulanmış eş istasyonu yok; canlı konum başlatılmadı.")
     if (liveLocationSharing) return
     if (checkSelfPermission(android.Manifest.permission.ACCESS_FINE_LOCATION) != android.content.pm.PackageManager.PERMISSION_GRANTED &&
       checkSelfPermission(android.Manifest.permission.ACCESS_COARSE_LOCATION) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
@@ -396,7 +397,7 @@ class PttForegroundService : Service() {
     val udpReady = transports.any { it is UdpRadioTransport }
     val wanReady = transports.any { it === wanTransport } && wanTransport?.isReady == true
     val (state, detail) = when (networkMode) {
-      "LAN" -> if (udpReady) "IDLE" to "Multicast hazır" else "CONNECTING" to (fallbackDetail ?: "Yerel multicast bekleniyor")
+      "LAN" -> if (udpReady) "IDLE" to "Multicast taşıması açık · doğrulanmış eş aranıyor" else "CONNECTING" to (fallbackDetail ?: "Yerel multicast bekleniyor")
       "WAN" -> if (wanReady) "IDLE" to (fallbackDetail ?: "WAN hazır · WSS/Opus/16000/1/20ms") else "CONNECTING" to (fallbackDetail ?: "WAN eş istasyonu bekleniyor")
       else -> when {
         udpReady && wanReady -> "IDLE" to "HYBRID · LAN + WAN hazır"
@@ -406,7 +407,7 @@ class PttForegroundService : Service() {
         else -> "CONNECTING" to (fallbackDetail ?: "HYBRID · taşıma yolu bekleniyor")
       }
     }
-    RadioRuntimeState.transportReady = transports.any { it.isReady }
+    RadioRuntimeState.transportReady = PeerReadiness.isReady(transports.any { it.isReady }, stations.size)
     emitStatus(state, detail)
     updateNotification("Kanal $channel · $detail")
   }
@@ -428,6 +429,10 @@ class PttForegroundService : Service() {
   private fun beginTransmit() {
     if (!running) {
       emitStatus("ERROR", "Önce radyo kanalına bağlanın")
+      return
+    }
+    if (stations.isEmpty()) {
+      emitStatus("WARNING", "Doğrulanmış eş istasyonu yok; PTT gönderilmedi")
       return
     }
     if (networkMode == "WAN" && wanTransport?.isReady != true) {
@@ -805,6 +810,10 @@ class PttForegroundService : Service() {
       emitStatus("WARNING", "Ağ taşıması hazır değil; mesaj gönderilmedi")
       return
     }
+    if (stations.isEmpty()) {
+      emitStatus("WARNING", "Doğrulanmış eş istasyonu yok; mesaj gönderilmedi")
+      return
+    }
     sendFrame(FrameType.TEXT, bytes)
   }
 
@@ -812,6 +821,10 @@ class PttForegroundService : Service() {
     if (!running) return
     if (transports.none { it.isReady }) {
       emitStatus("WARNING", "Ağ taşıması hazır değil; konum gönderilmedi")
+      return
+    }
+    if (stations.isEmpty()) {
+      emitStatus("WARNING", "Doğrulanmış eş istasyonu yok; konum gönderilmedi")
       return
     }
     try {
@@ -915,6 +928,7 @@ class PttForegroundService : Service() {
   private fun publishStations() {
     val now = SystemClock.elapsedRealtime()
     stations.entries.removeIf { now - it.value.lastSeenElapsedMs > STATION_TIMEOUT_MS }
+    RadioRuntimeState.transportReady = PeerReadiness.isReady(transports.any { it.isReady }, stations.size)
     RadioEventHub.emit("onStations", mapOf("stations" to stations.map { (id, presence) -> mapOf(
       "senderId" to id, "lastSeenMs" to presence.lastSeenMs, "rttMs" to presence.rttMs,
     ) }))
