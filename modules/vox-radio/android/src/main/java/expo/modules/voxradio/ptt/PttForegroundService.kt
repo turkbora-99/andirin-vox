@@ -87,6 +87,7 @@ class PttForegroundService : Service() {
     private const val LEASE_TIMEOUT_MS = 3_000L
     private const val MAX_TRANSMIT_MS = 30_000L
     private const val STATION_TIMEOUT_MS = 8_000L
+    private const val PLAYBACK_RETRY_DELAY_MS = 1_500L
   }
 
   private data class StationPresence(val lastSeenElapsedMs: Long, val lastSeenMs: Long, val rttMs: Long?)
@@ -114,6 +115,7 @@ class PttForegroundService : Service() {
   @Volatile private var audioTrack: AudioTrack? = null
   @Volatile private var captureThread: Thread? = null
   @Volatile private var playoutTask: ScheduledFuture<*>? = null
+  @Volatile private var playbackRetryTask: ScheduledFuture<*>? = null
   @Volatile private var leaseCheckTask: ScheduledFuture<*>? = null
   @Volatile private var stationHeartbeatTask: ScheduledFuture<*>? = null
   @Volatile private var txTimeoutTask: ScheduledFuture<*>? = null
@@ -145,7 +147,10 @@ class PttForegroundService : Service() {
   private var audioModeToRestore: Int? = null
   private var previousCommunicationDevice: AudioDeviceInfo? = null
   private var previousSpeakerphoneState: Boolean? = null
+  private var audioRouteStateCaptured = false
   private var communicationRouteConfigured = false
+  private var forceSpeakerFallback = false
+  private var playbackWarningActive = false
   private var aec: AcousticEchoCanceler? = null
   private var ns: NoiseSuppressor? = null
   private var agc: AutomaticGainControl? = null
@@ -442,8 +447,8 @@ class PttForegroundService : Service() {
       return
     }
     try {
-      acquireAudioFocus()
-      ensureCommunicationAudioRoute()
+      if (!acquireAudioFocus()) throw IllegalStateException("Android başka bir uygulamaya ses odağı verdi; yayın başlatılamadı")
+      if (!ensureCommunicationAudioRoute()) throw IllegalStateException("Android ses çıkış rotası seçilemedi; yayın başlatılamadı")
       val record = createAudioRecord()
       audioRecord = record
       record.startRecording()
@@ -568,10 +573,22 @@ class PttForegroundService : Service() {
   }
 
   private fun startPlayback() {
-    if (playoutTask != null) return
+    if (playoutTask != null || !running || activeSpeakerId == null) return
+    if (playbackRetryTask?.isDone == false) return
+    if (!acquireAudioFocus()) {
+      reportPlaybackUnavailable("Android ses odağı başka bir uygulamada; radyo bağlantısı açık kalacak ve ses tekrar denenecek")
+      schedulePlaybackRetry()
+      return
+    }
+    if (!ensureCommunicationAudioRoute()) {
+      releaseAudioFocus()
+      restoreAudioMode()
+      reportPlaybackUnavailable("Android ses çıkış rotası seçilemedi; radyo bağlantısı açık kalacak ve ses tekrar denenecek")
+      schedulePlaybackRetry()
+      return
+    }
+    var createdTrack: AudioTrack? = null
     try {
-      acquireAudioFocus()
-      ensureCommunicationAudioRoute()
       val sampleRate = PassThroughOpusCodec.SAMPLE_RATE
       val minimum = AudioTrack.getMinBufferSize(sampleRate, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT)
       if (minimum <= 0) throw IllegalStateException("Cihaz ses çalma formatını desteklemiyor")
@@ -592,9 +609,15 @@ class PttForegroundService : Service() {
         .setTransferMode(AudioTrack.MODE_STREAM)
         .setBufferSizeInBytes(maxOf(minimum * 2, PassThroughOpusCodec.FRAME_BYTES * 8))
         .build()
-      if (track.state != AudioTrack.STATE_INITIALIZED) { track.release(); throw IllegalStateException("AudioTrack başlatılamadı") }
+      createdTrack = track
+      if (track.state != AudioTrack.STATE_INITIALIZED) throw IllegalStateException("AudioTrack başlatılamadı")
       audioTrack = track
       track.play()
+      if (!isAudioTrackRouteConfirmed(track)) {
+        if (!selectSpeakerFallback() || !isAudioTrackRouteConfirmed(track)) {
+          throw IllegalStateException("Android etkin ses çıkış rotasını doğrulayamadı")
+        }
+      }
       playoutTask = audioExecutor.scheduleAtFixedRate({
         try {
           val (_, packet) = (if (networkMode == "LAN") jitter.poll() else encodedJitter.poll())
@@ -613,17 +636,55 @@ class PttForegroundService : Service() {
             if (written <= 0) throw IllegalStateException("Ses çıkışına PCM frame yazılamadı")
             offset += written
           }
-        } catch (_: Exception) {
-          // Playout is best-effort; lease timeout or END closes the track below.
+        } catch (error: Exception) {
+          playoutTask?.cancel(false)
+          postService {
+            if (audioTrack === track) {
+              stopPlayback()
+              reportPlaybackUnavailable("Ses çalma kesildi; radyo bağlantısı açık kalacak ve ses tekrar denenecek: ${error.message ?: "ses çıkışı hatası"}")
+              schedulePlaybackRetry()
+            }
+          }
         }
       }, 60, PassThroughOpusCodec.FRAME_DURATION_MS.toLong(), TimeUnit.MILLISECONDS)
+      playbackRetryTask?.cancel(false)
+      playbackRetryTask = null
+      playbackWarningActive = false
     } catch (error: Exception) {
-      stopPlayback()
-      failSession(error.message ?: "Ses çıkışı başlatılamadı")
+      playoutTask?.cancel(false)
+      playoutTask = null
+      audioTrack = null
+      try { createdTrack?.release() } catch (_: Exception) { }
+      releaseAudioFocus()
+      restoreAudioMode()
+      reportPlaybackUnavailable("Ses çıkışı başlatılamadı; radyo bağlantısı açık kalacak ve tekrar denenecek: ${error.message ?: "bilinmeyen ses hatası"}")
+      schedulePlaybackRetry()
+    }
+  }
+
+  private fun reportPlaybackUnavailable(detail: String) {
+    if (playbackWarningActive) return
+    playbackWarningActive = true
+    emitStatus("WARNING", detail)
+  }
+
+  private fun schedulePlaybackRetry() {
+    if (!running || activeSpeakerId == null || playbackRetryTask?.isDone == false) return
+    playbackRetryTask = try {
+      heartbeatExecutor.schedule({
+        playbackRetryTask = null
+        postService {
+          if (running && activeSpeakerId != null && audioTrack == null && !transmitting) startPlayback()
+        }
+      }, PLAYBACK_RETRY_DELAY_MS, TimeUnit.MILLISECONDS)
+    } catch (_: RejectedExecutionException) {
+      null
     }
   }
 
   private fun stopPlayback() {
+    playbackRetryTask?.cancel(false)
+    playbackRetryTask = null
     playoutTask?.cancel(true)
     playoutTask = null
     jitter.reset()
@@ -632,6 +693,8 @@ class PttForegroundService : Service() {
     audioTrack = null
     try { if (track?.playState == AudioTrack.PLAYSTATE_PLAYING) track.stop() } catch (_: Exception) { }
     try { track?.release() } catch (_: Exception) { }
+    playbackWarningActive = false
+    forceSpeakerFallback = false
     if (!transmitting) {
       releaseAudioFocus()
       restoreAudioMode()
@@ -889,36 +952,37 @@ class PttForegroundService : Service() {
     }
   }
 
-  private fun acquireAudioFocus() {
-    if (focusRequest != null || legacyFocusListener != null) return
-    val manager = getSystemService(AUDIO_SERVICE) as AudioManager
-    val listener = AudioManager.OnAudioFocusChangeListener { change ->
-      if (change <= AudioManager.AUDIOFOCUS_LOSS) postService {
-        if (transmitting) endTransmit("IDLE") else if (audioTrack != null) stopPlayback()
+  private fun acquireAudioFocus(): Boolean {
+    if (focusRequest != null || legacyFocusListener != null) return true
+    return try {
+      val manager = getSystemService(AUDIO_SERVICE) as AudioManager
+      val listener = AudioManager.OnAudioFocusChangeListener { change ->
+        if (change <= AudioManager.AUDIOFOCUS_LOSS) postService {
+          if (transmitting) endTransmit("IDLE") else if (audioTrack != null) stopPlayback()
+        }
       }
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+        val request = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE)
+          .setAudioAttributes(
+            AudioAttributes.Builder()
+              .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+              .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+              .build(),
+          )
+          .setOnAudioFocusChangeListener(listener)
+          .setWillPauseWhenDucked(true)
+          .build()
+        if (manager.requestAudioFocus(request) != AudioManager.AUDIOFOCUS_REQUEST_GRANTED) return false
+        focusRequest = request
+      } else {
+        if (manager.requestAudioFocus(listener, AudioManager.STREAM_VOICE_CALL, AudioManager.AUDIOFOCUS_GAIN_TRANSIENT) != AudioManager.AUDIOFOCUS_REQUEST_GRANTED) return false
+        legacyFocusListener = listener
+      }
+      focusListener = listener
+      true
+    } catch (_: Exception) {
+      false
     }
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-      val request = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE)
-        .setAudioAttributes(
-          AudioAttributes.Builder()
-            .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
-            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-            .build(),
-        )
-        .setOnAudioFocusChangeListener(listener)
-        .setWillPauseWhenDucked(true)
-        .build()
-      if (manager.requestAudioFocus(request) != AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
-        throw IllegalStateException("Ses odağı alınamadı")
-      }
-      focusRequest = request
-    } else {
-      legacyFocusListener = listener
-      if (manager.requestAudioFocus(listener, AudioManager.STREAM_VOICE_CALL, AudioManager.AUDIOFOCUS_GAIN_TRANSIENT) != AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
-        throw IllegalStateException("Ses odağı alınamadı")
-      }
-    }
-    focusListener = listener
   }
 
   private fun releaseAudioFocus() {
@@ -934,7 +998,7 @@ class PttForegroundService : Service() {
 
   private fun restoreAudioMode() {
     if (transmitting || audioTrack != null) return
-    if (!communicationRouteConfigured && audioModeToRestore == null) return
+    if (!audioRouteStateCaptured && audioModeToRestore == null) return
     val manager = getSystemService(AUDIO_SERVICE) as AudioManager
     try {
       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
@@ -949,20 +1013,27 @@ class PttForegroundService : Service() {
     } catch (_: Exception) { }
     previousCommunicationDevice = null
     previousSpeakerphoneState = null
+    audioRouteStateCaptured = false
     communicationRouteConfigured = false
     val previousMode = audioModeToRestore
     audioModeToRestore = null
     if (previousMode != null) try { manager.mode = previousMode } catch (_: Exception) { }
   }
 
-  private fun ensureCommunicationAudioRoute() {
-    if (communicationRouteConfigured) return
-    val manager = getSystemService(AUDIO_SERVICE) as AudioManager
-    if (audioModeToRestore == null) audioModeToRestore = manager.mode
-    manager.mode = AudioManager.MODE_IN_COMMUNICATION
+  private fun ensureCommunicationAudioRoute(): Boolean {
+    if (communicationRouteConfigured) return true
     try {
-      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-        previousCommunicationDevice = manager.communicationDevice
+      val manager = getSystemService(AUDIO_SERVICE) as AudioManager
+      if (!audioRouteStateCaptured) {
+        audioModeToRestore = manager.mode
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) previousCommunicationDevice = manager.communicationDevice
+        else previousSpeakerphoneState = manager.isSpeakerphoneOn
+        audioRouteStateCaptured = true
+      }
+      manager.mode = AudioManager.MODE_IN_COMMUNICATION
+      if (manager.mode != AudioManager.MODE_IN_COMMUNICATION) return false
+
+      val configured = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
         val outputs = manager.availableCommunicationDevices
         val headsetTypes = setOf(
           AudioDeviceInfo.TYPE_BLUETOOTH_SCO,
@@ -971,22 +1042,83 @@ class PttForegroundService : Service() {
           AudioDeviceInfo.TYPE_WIRED_HEADPHONES,
           AudioDeviceInfo.TYPE_USB_HEADSET,
         )
-        val selected = outputs.firstOrNull { it.type in headsetTypes }
-          ?: outputs.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
-          ?: outputs.firstOrNull()
-        if (selected != null) manager.setCommunicationDevice(selected)
+        val speaker = outputs.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
+        val selected = if (forceSpeakerFallback) speaker else {
+          outputs.firstOrNull { it.type in headsetTypes }
+            ?: speaker
+            ?: outputs.firstOrNull()
+        }
+        val selectedDeviceSet = selected != null && manager.setCommunicationDevice(selected)
+        if (selectedDeviceSet) true else {
+          speaker != null && speaker.id != selected?.id && manager.setCommunicationDevice(speaker)
+        }
       } else {
-        previousSpeakerphoneState = manager.isSpeakerphoneOn
-        val externalRoutePresent = manager.getDevices(AudioManager.GET_DEVICES_OUTPUTS).any {
-          it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
-            it.type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
+        val outputs = manager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+        val wiredRoutePresent = outputs.any {
+          it.type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
             it.type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES ||
             it.type == AudioDeviceInfo.TYPE_USB_HEADSET
         }
-        if (!externalRoutePresent) manager.isSpeakerphoneOn = true
+        val activeBluetoothSco = outputs.any { it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO } && manager.isBluetoothScoOn
+        if (wiredRoutePresent || activeBluetoothSco) {
+          if (manager.isSpeakerphoneOn) manager.isSpeakerphoneOn = false
+          !manager.isSpeakerphoneOn && (!activeBluetoothSco || manager.isBluetoothScoOn)
+        } else {
+          // Legacy Android cannot select/confirm a new Bluetooth communication device here;
+          // use the verifiable built-in speaker instead of claiming a non-active SCO route.
+          if (!manager.isSpeakerphoneOn) manager.isSpeakerphoneOn = true
+          manager.isSpeakerphoneOn
+        }
       }
-    } catch (_: Exception) { }
-    communicationRouteConfigured = true
+      communicationRouteConfigured = configured
+      return configured
+    } catch (_: Exception) {
+      communicationRouteConfigured = false
+      return false
+    }
+  }
+
+  private fun isAudioTrackRouteConfirmed(track: AudioTrack): Boolean {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return communicationRouteConfigured
+    return try {
+      val routed = track.routedDevice ?: return false
+      val manager = getSystemService(AUDIO_SERVICE) as AudioManager
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+        manager.communicationDevice?.id == routed.id
+      } else if (manager.isSpeakerphoneOn) {
+        routed.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
+      } else {
+        routed.type in setOf(
+          AudioDeviceInfo.TYPE_BLUETOOTH_SCO,
+          AudioDeviceInfo.TYPE_WIRED_HEADSET,
+          AudioDeviceInfo.TYPE_WIRED_HEADPHONES,
+          AudioDeviceInfo.TYPE_USB_HEADSET,
+        )
+      }
+    } catch (_: Exception) {
+      false
+    }
+  }
+
+  private fun selectSpeakerFallback(): Boolean {
+    return try {
+      val manager = getSystemService(AUDIO_SERVICE) as AudioManager
+      val selected = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+        val speaker = manager.availableCommunicationDevices.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
+          ?: return false
+        manager.setCommunicationDevice(speaker)
+      } else {
+        if (!manager.isSpeakerphoneOn) manager.isSpeakerphoneOn = true
+        manager.isSpeakerphoneOn
+      }
+      if (selected) {
+        communicationRouteConfigured = true
+        forceSpeakerFallback = true
+      }
+      selected
+    } catch (_: Exception) {
+      false
+    }
   }
 
   private fun postService(action: () -> Unit) {

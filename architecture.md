@@ -61,7 +61,7 @@ Kanal anahtarı bütün eşlerde ortaktır. İstasyon kimliği tek başına krip
 
 ## Android servis ve telemetri
 
-`ACTION_START` foreground servisini başlatır. PTT yayını 30 saniyelik native zaman aşımıyla kesilir. Serbest bırakma/hata yolları ses yakalama, ses efektleri, audio focus, multicast kilidi ve CPU kilidini bırakır. CPU WakeLock uzun süreli ekran-kapalı davranışı için cihazda ayrıca sınanmalıdır.
+`ACTION_START` foreground servisini başlatır. PTT yayını 30 saniyelik native zaman aşımıyla kesilir. Serbest bırakma/hata yolları ses yakalama, ses efektleri, audio focus, multicast kilidi ve CPU kilidini bırakır. RX sırasında audio focus/route alınamazsa veya aktif `AudioTrack` çalma hatası verirse signaling ve radyo oturumu korunur; kullanıcıya uyarı verilir ve playback 1,5 saniyelik aralıkla yeniden denenir. Android 12+ route seçiminde `setCommunicationDevice` sonucu ve AudioTrack'in raporladığı gerçek çıkış aygıtı karşılaştırılır; uyumsuzsa yerleşik hoparlör denenir. Android 12 öncesinde kablolu çıkış veya zaten etkin SCO yolu tercih edilir; AudioTrack rotası doğrulanamazsa yerleşik hoparlör denenir. Başarılı kurulumdan önceki iletişim cihazı/speakerphone ve audio mode saklanır ve oturum bitiminde geri yüklenir. CPU WakeLock uzun süreli ekran-kapalı davranışı için cihazda ayrıca sınanmalıdır.
 
 Ses seviyesi AudioRecord PCM16 RMS değerinden dBFS hesaplanarak en fazla saniyede 10 kez gönderilir. AEC/NS/AGC alanları Android efektlerinin gerçek etkin durumudur. İlk olay gelene kadar UI değeri ölçülmüyor gösterir.
 
