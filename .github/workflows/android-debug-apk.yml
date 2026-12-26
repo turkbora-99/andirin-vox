@@ -35,6 +35,12 @@ jobs:
           node-version: 22
           cache: pnpm
 
+      - name: Read app version
+        id: app-version
+        run: |
+          version=$(node -p "require('./package.json').version")
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
@@ -65,14 +71,30 @@ jobs:
       - name: Generate Android project
         run: pnpm exec expo prebuild --platform android --no-install
 
+      - name: Verify standalone JavaScript bundle configuration
+        run: |
+          grep -Eq '^[[:space:]]*debuggableVariants[[:space:]]*=[[:space:]]*\[\][[:space:]]*$' android/app/build.gradle
+          grep -Eq 'versionCode 107' android/app/build.gradle
+          grep -Eq 'versionName "1\.0\.7"' android/app/build.gradle
+
       - name: Build installable debug APK
         working-directory: android
         run: ./gradlew --no-daemon :app:assembleDebug
 
+      - name: Verify APK bundle and identity
+        run: |
+          apk=android/app/build/outputs/apk/debug/app-debug.apk
+          unzip -Z1 "$apk" | grep -Fx 'assets/index.android.bundle'
+          aapt=$(find "$ANDROID_HOME/build-tools" -type f -name aapt -print -quit)
+          test -n "$aapt"
+          badging=$("$aapt" dump badging "$apk")
+          grep -F "name='space.manus.andirinvox.t067053769148115'" <<< "$badging"
+          grep -F "versionCode='107' versionName='1.0.7'" <<< "$badging"
+
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: Andirin-VOX-debug-APK-${{ github.sha }}
+          name: Andirin-VOX-${{ steps.app-version.outputs.version }}-standalone-debug-APK-${{ github.sha }}
           path: android/app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
           retention-days: 30
