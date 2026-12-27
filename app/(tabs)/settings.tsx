@@ -45,7 +45,7 @@ export default function SettingsScreen() {
 }
 
 function SettingsForm({ radio }: { radio: ReturnType<typeof useRadio> }) {
-  const { settings, channelSecret, saveSettings, connected, localReady, connectionDetail, wifiStatus, nativeAvailable, connectionMode, connect, disconnect, toast, dismissToast, showToast, stations, pttState } = radio;
+  const { settings, channelSecret, saveSettings, connected, localReady, connectionDetail, connectionStatus, copyConnectionDiagnostics, wifiStatus, nativeAvailable, connectionMode, connect, disconnect, toast, dismissToast, showToast, stations, pttState } = radio;
   const [alias, setAlias] = useState(settings.alias);
   const [stationId, setStationId] = useState(settings.stationId);
   const [group, setGroup] = useState(settings.group);
@@ -209,8 +209,8 @@ function SettingsForm({ radio }: { radio: ReturnType<typeof useRadio> }) {
 
   const networkTypeLabel = !wifiStatus ? "Bilinmiyor" : ({ WIFI: "Wi‑Fi", MOBILE: "Mobil veri", VPN: "VPN", ETHERNET: "Ethernet", OTHER: "Diğer ağ", NONE: "Ağ yok", UNKNOWN: "Bilinmiyor" } as const)[wifiStatus.networkType];
   const internetLabel = !wifiStatus ? "Durum alınamadı" : wifiStatus.internetValidated ? "İnternet erişimi doğrulandı" : "İnternet bağlantısı yok";
-  const radioLinkLabel = !connected ? "Oturum kapalı" : connectionMode === "demo" ? "Önizleme · ağ bağlantısı yok" : stations.length > 0 ? settings.networkMode === "WAN" ? `İnternet üzerinden bağlı · ${stations.length} aktif eş` : `${stations.length} doğrulanmış aktif eş` : connectionDetail.startsWith("Multicast taşıması açık") ? "LAN yolu açık · doğrulanmış eş bulunmadı" : connectionDetail.startsWith("WAN hazır ·") ? "WSS eş bulundu · radyo heartbeat doğrulanıyor" : connectionDetail.startsWith("HYBRID ·") ? "Hibrit taşıma açık · doğrulanmış eş bekleniyor" : /yeniden bağlanıyor|ağ değişti/i.test(connectionDetail) ? "Yeniden bağlanıyor" : connectionDetail || "Eş istasyonu bekleniyor";
-  const peerDiagnosticLabel = !connected || connectionMode !== "native" ? nativeAvailable ? "Oturum kapalı" : "Özel Android build gerekli" : stations.length > 0 ? `${stations.length} doğrulanmış aktif eş` : connectionDetail.startsWith("Multicast taşıması açık") ? "Multicast açık · doğrulanmış eş yok" : connectionDetail.startsWith("WAN hazır ·") ? "WSS eşi var · radyo heartbeat bekleniyor" : connectionDetail.startsWith("HYBRID ·") ? "Hibrit taşıma açık · doğrulanmış eş bekleniyor" : connectionDetail || (localReady ? "Doğrulanmış eş aranıyor" : "Bağlanıyor");
+  const radioLinkLabel = connectionStatus?.state === "ERROR" ? connectionStatus.detail : !connected ? "Oturum kapalı" : connectionMode === "demo" ? "Önizleme · ağ bağlantısı yok" : stations.length > 0 ? settings.networkMode === "WAN" ? `İnternet üzerinden bağlı · ${stations.length} aktif eş` : `${stations.length} doğrulanmış aktif eş` : connectionStatus?.phase ? connectionDetail || connectionStatus.detail : connectionDetail || "Eş istasyonu bekleniyor";
+  const peerDiagnosticLabel = connectionStatus?.state === "ERROR" ? connectionStatus.detail : !connected || connectionMode !== "native" ? nativeAvailable ? "Oturum kapalı" : "Özel Android build gerekli" : stations.length > 0 ? `${stations.length} doğrulanmış aktif eş` : connectionStatus?.phase ? connectionDetail || connectionStatus.detail : connectionDetail || (localReady ? "Doğrulanmış eş aranıyor" : "Bağlanıyor");
   const dataSaverLabel = !wifiStatus ? "Bilinmiyor" : !wifiStatus.dataSaverEnabled ? "Kapalı / uygulama kısıtlı değil" : wifiStatus.dataSaverWhitelisted ? "Açık · bu uygulama istisnalı" : "Açık · arka plan verisini kısıtlayabilir";
 
   return (
@@ -235,10 +235,17 @@ function SettingsForm({ radio }: { radio: ReturnType<typeof useRadio> }) {
               <DiagnosticRow label="Ağ türü" value={networkTypeLabel} />
               <DiagnosticRow label="İnternet" value={internetLabel} />
               <DiagnosticRow label="Radyo yolu" value={radioLinkLabel} />
+              {networkMode !== "LAN" ? <>
+                <DiagnosticRow label="WAN aşaması" value={connectionStatus?.phase ?? "—"} />
+                <DiagnosticRow label="Relay / doğrulanmış eş" value={`${connectionStatus?.relayPeerCount ?? 0} / ${stations.length}`} />
+                <DiagnosticRow label="HTTP / close / hata kodu" value={[connectionStatus?.httpStatus, connectionStatus?.closeCode, connectionStatus?.errorCode].filter((value) => value != null).join(" / ") || "—"} />
+              </> : null}
               <DiagnosticRow label="Ölçümlü bağlantı" value={wifiStatus?.metered ? "Evet · mobil veri ücreti olabilir" : wifiStatus ? "Hayır / ölçümlü değil" : "Bilinmiyor"} />
               <DiagnosticRow label="Data Saver" value={dataSaverLabel} />
               <DiagnosticRow label="Arka plan" value={!wifiStatus ? "Bilinmiyor" : wifiStatus.backgroundRestricted ? "Kısıt bildirildi" : "Kısıt bildirilmiyor"} />
             </View>
+            <Pressable accessibilityRole="button" onPress={() => void copyConnectionDiagnostics()} style={styles.networkAction}><Ionicons name="copy-outline" size={16} color={Vox.cyan} /><Text style={styles.networkActionText}>GÜVENLİ TANILAMA KOPYALA</Text></Pressable>
+            <Text style={styles.helper}>Kopya yalnızca sürüm, UTC zaman, ağ türü, aşama/kodlar, eş sayıları, API ana adresi ve grup:port:kanal kapsamını içerir; anahtar, QR, oda kimliği/proof bilgisi veya mesaj içermez.</Text>
             {wifiStatus && (wifiStatus.dataSaverEnabled && !wifiStatus.dataSaverWhitelisted || wifiStatus.backgroundRestricted) ? <Text style={styles.validation}>Android veri tasarrufu veya arka plan kısıtı, ekran kapalıyken yeniden bağlanmayı/iletişimi geciktirebilir. Üreticiye özel pil yönetimi ayrıca etkili olabilir.</Text> : null}
             <Text style={styles.helper}>Ağ geçişinde WSS oturumu otomatik yeniden bağlanmayı dener. Durum bilgisi Android’in bildirdiği ağla sınırlıdır; operatör, OEM veya uygulama bazlı engellerin tümü tespit edilemeyebilir.</Text>
             <View style={styles.networkActionRow}>

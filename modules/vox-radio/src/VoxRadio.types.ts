@@ -13,6 +13,8 @@ export type LocalWifiStatus = Pick<WifiStatus, "wifiConnected" | "hotspotActive"
 export type LocalHotspot = { active: boolean; ssid?: string | null; passphrase?: string | null; error?: string };
 export type VoxRadioTransportCapabilities = { wanRelay: boolean; webRtc?: boolean };
 
+export type WanConnectionPhase = "PREPARING" | "CONNECTING" | "JOINING" | "WAITING_FOR_PEER" | "VERIFYING_PEER" | "RETRYING" | "READY" | "ERROR";
+
 export type VoxRadioStatus = {
   state: "IDLE" | "TRANSMITTING" | "RECEIVING" | "CHANNEL_BUSY" | "CONNECTING" | "ERROR" | "WARNING";
   detail: string;
@@ -20,6 +22,15 @@ export type VoxRadioStatus = {
   speakerName: string | null;
   channel: number;
   connected: boolean;
+  phase?: WanConnectionPhase | null;
+  networkDetail?: string | null;
+  relayPeerCount?: number | null;
+  verifiedPeerCount?: number | null;
+  retryAttempt?: number | null;
+  errorClass?: string | null;
+  httpStatus?: number | null;
+  closeCode?: number | null;
+  errorCode?: string | null;
 };
 
 export type VoxRadioMessage = {

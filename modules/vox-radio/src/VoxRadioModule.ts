@@ -1,6 +1,6 @@
 import { NativeModule, requireNativeModule } from "expo";
 
-import type { LocalWifiStatus, VoxRadioEvents, VoxRadioMessage, VoxRadioLocation, VoxRadioSessionConfig, VoxRadioStatus, VoxRadioTransportCapabilities, WifiStatus } from "./VoxRadio.types";
+import type { LocalWifiStatus, WanConnectionPhase, VoxRadioEvents, VoxRadioMessage, VoxRadioLocation, VoxRadioSessionConfig, VoxRadioStatus, VoxRadioTransportCapabilities, WifiStatus } from "./VoxRadio.types";
 
 declare class VoxRadioModule extends NativeModule<VoxRadioEvents> {
   startSession(group: string, port: number, channel: number, secret: string, senderId: string, senderName: string, encryptionEnabled: boolean): Promise<boolean>;
@@ -20,4 +20,4 @@ declare class VoxRadioModule extends NativeModule<VoxRadioEvents> {
 const nativeModule = requireNativeModule<VoxRadioModule>("VoxRadio");
 
 export default nativeModule;
-export type { LocalWifiStatus, VoxRadioEvents, VoxRadioMessage, VoxRadioLocation, VoxRadioSessionConfig, VoxRadioStatus, VoxRadioTransportCapabilities, WifiStatus };
+export type { LocalWifiStatus, WanConnectionPhase, VoxRadioEvents, VoxRadioMessage, VoxRadioLocation, VoxRadioSessionConfig, VoxRadioStatus, VoxRadioTransportCapabilities, WifiStatus };

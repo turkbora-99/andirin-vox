@@ -4,6 +4,16 @@ import android.content.Context
 import android.net.ConnectivityManager
 import android.net.Network
 import android.os.Build
+import java.net.ConnectException
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
+import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledExecutorService
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.ThreadLocalRandom
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import javax.net.ssl.SSLException
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
@@ -12,15 +22,6 @@ import okhttp3.WebSocketListener
 import okio.ByteString
 import org.json.JSONArray
 import org.json.JSONObject
-import java.io.IOException
-import java.net.URI
-import java.util.UUID
-import java.util.concurrent.Executors
-import java.util.concurrent.ScheduledExecutorService
-import java.util.concurrent.ScheduledFuture
-import java.util.concurrent.ThreadLocalRandom
-import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * TURN-free WAN transport using the backend's authenticated WSS binary relay.
@@ -34,14 +35,14 @@ class WanRelayTransport(
   channel: Int,
   secret: ByteArray,
   private val onPacket: (ByteArray) -> Unit,
-  private val onReadiness: (ready: Boolean, peerCount: Int, detail: String) -> Unit,
+  private val onReadiness: (WanConnectionStatus) -> Unit,
   private val onFailure: (String) -> Unit,
 ) : RadioTransport {
   private val appContext = context.applicationContext
   private val apiBase = WanWebRtcTransport.validateApiBaseUrl(apiBaseUrl, appContext)
   private val signalingUrl = websocketUrl(apiBase)
   private val roomIdentity = WanRoomIdentity.derive(secret, group, port, channel)
-  private val peerId = UUID.randomUUID().toString().replace("-", "").lowercase().take(32)
+  private val peerIdGenerator = WanPeerIdGenerator()
   private val closed = AtomicBoolean(false)
   private val failed = AtomicBoolean(false)
   private val executor: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor { task ->
@@ -67,6 +68,7 @@ class WanRelayTransport(
       post {
         if (defaultNetworkKey == networkKey) {
           defaultNetworkKey = null
+          // Keep the observed flag set: the next available network is a real transition.
           restartForNetworkChange()
         }
       }
@@ -78,36 +80,44 @@ class WanRelayTransport(
   @Volatile private var joined = false
   private val peerIds = linkedSetOf<String>() // Accessed only on executor.
   private var defaultNetworkKey: String? = null
+  private var hasObservedDefaultNetwork = false
   private var reconnectAttempt = 0
   private var reconnectTask: ScheduledFuture<*>? = null
   private var networkCallbackRegistered = false
 
   override val isReady: Boolean get() = ready && joined && !closed.get()
 
-  init {
-    require(peerId.length in 1..32) { "Generated WAN peer ID is invalid" }
-  }
-
   fun start() {
     if (closed.get()) throw IllegalStateException("WAN relay transport is closed")
     try {
       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && connectivityManager != null) {
+        // Snapshot before registration. Android immediately reports the current default network
+        // through onAvailable; treating that first callback as a transition can cancel connect().
+        try {
+          val active = connectivityManager.activeNetwork
+          if (active != null) {
+            defaultNetworkKey = active.toString()
+            hasObservedDefaultNetwork = true
+          }
+        } catch (_: Exception) {
+          // If the snapshot is unavailable, onDefaultNetworkChanged treats the first callback as initialization.
+        }
         connectivityManager.registerDefaultNetworkCallback(networkCallback)
         networkCallbackRegistered = true
       }
     } catch (_: Exception) {
       // The socket still uses Android's default process network; reconnect backoff handles failures.
     }
-    publishReadiness("WAN rölesi hazırlanıyor")
+    publishStatus(WanConnectionPhase.PREPARING, "WAN rölesi hazırlanıyor")
     post { connect() }
   }
 
   override fun send(bytes: ByteArray) {
     require(bytes.size in 1..MAX_PACKET_BYTES) { "WAN radio packet must be 1..$MAX_PACKET_BYTES bytes" }
-    if (!isReady) throw IOException("WAN rölesi bağlı değil; paket gönderilmedi")
-    val socket = webSocket ?: throw IOException("WAN signaling soketi kullanılamıyor")
+    if (!isReady) throw java.io.IOException("WAN rölesi bağlı değil; paket gönderilmedi")
+    val socket = webSocket ?: throw java.io.IOException("WAN signaling soketi kullanılamıyor")
     if (!socket.send(ByteString.of(*bytes.copyOf()))) {
-      throw IOException("WAN paketi signaling soketine alınmadı")
+      throw java.io.IOException("WAN paketi signaling soketine alınmadı")
     }
   }
 
@@ -117,24 +127,32 @@ class WanRelayTransport(
     reconnectTask = null
     joined = false
     peerIds.clear()
-    setReady(false, "WAN signaling bağlantısı kuruluyor")
+    ready = false
+
+    // A server may still be cleaning up an older socket after a mobile-network loss. Each
+    // handshake gets a distinct temporary peer ID so a stale session cannot block rejoin.
+    val connectionPeerId = peerIdGenerator.next()
+    publishStatus(WanConnectionPhase.CONNECTING, "WSS bağlantısı kuruluyor")
 
     val request = Request.Builder().url(signalingUrl).build()
     val candidate = client.newWebSocket(request, object : WebSocketListener() {
       override fun onOpen(socket: WebSocket, response: Response) {
         post {
           if (webSocket !== socket || closed.get()) return@post
+          publishStatus(WanConnectionPhase.JOINING, "WSS açık; güvenli odaya katılım gönderiliyor")
           val join = JSONObject()
             .put("type", "join")
             .put("roomId", roomIdentity.roomId)
-            .put("peerId", peerId)
+            .put("peerId", connectionPeerId)
             .put("roomProof", roomIdentity.roomProof)
-          if (!socket.send(join.toString())) handleSocketFailure(socket, "WAN oda katılımı gönderilemedi")
+          if (!socket.send(join.toString())) {
+            handleSocketFailure(socket, "WAN oda katılımı gönderilemedi", "JoinSendFailed")
+          }
         }
       }
 
       override fun onMessage(socket: WebSocket, text: String) {
-        post { if (webSocket === socket) handleSignal(socket, text) }
+        post { if (webSocket === socket) handleSignal(socket, text, connectionPeerId) }
       }
 
       override fun onMessage(socket: WebSocket, bytes: ByteString) {
@@ -142,7 +160,7 @@ class WanRelayTransport(
         post {
           if (webSocket !== socket || closed.get() || !joined) return@post
           if (packet.isEmpty() || packet.size > MAX_PACKET_BYTES) {
-            fatal("WAN rölesinden sınır dışı paket alındı")
+            fatal("WAN rölesinden sınır dışı paket alındı", "InvalidRelayPacket")
             return@post
           }
           onPacket(packet)
@@ -153,27 +171,36 @@ class WanRelayTransport(
         post {
           val status = response?.code
           if (webSocket !== socket || closed.get()) return@post
+          val errorClass = safeErrorClass(error)
           if (status != null && status in 400..499 && status != 408 && status != 429) {
             val detail = when (status) {
-              401, 403 -> "WAN rölesi erişim isteğini reddetti (HTTP $status); canlı servis erişimini kontrol edin."
-              404 -> "WAN röle uç noktası bulunamadı (HTTP 404); backend sürümü/yayın yolu güncel değil."
-              else -> "WAN röle bağlantısı sunucu tarafından reddedildi (HTTP $status)."
+              401, 403 -> "WAN rölesi erişimi reddedildi (HTTP $status)."
+              404 -> "WAN röle uç noktası bulunamadı (HTTP 404); sunucu yayın yolunu kontrol edin."
+              else -> "WAN signaling el sıkışması reddedildi (HTTP $status)."
             }
-            fatal(detail)
+            fatal(detail, errorClass, httpStatus = status, errorCode = "HTTP_$status")
           } else {
-            handleSocketFailure(socket, error.message ?: (status?.let { "WAN signaling HTTP $it" } ?: "WAN signaling bağlantısı kesildi"))
+            val detail = safeErrorDetail(error, status)
+            handleSocketFailure(socket, detail, errorClass, httpStatus = status)
           }
         }
       }
 
       override fun onClosed(socket: WebSocket, code: Int, reason: String) {
-        post { handleSocketFailure(socket, "WAN signaling bağlantısı kapandı") }
+        post {
+          handleSocketFailure(
+            socket,
+            "WSS bağlantısı kapandı (close code $code)",
+            errorClass = "WebSocketClosed",
+            closeCode = code,
+          )
+        }
       }
     })
     webSocket = candidate
   }
 
-  private fun handleSignal(socket: WebSocket, text: String) {
+  private fun handleSignal(socket: WebSocket, text: String, connectionPeerId: String) {
     if (closed.get()) return
     try {
       val message = JSONObject(text)
@@ -182,52 +209,60 @@ class WanRelayTransport(
       if (!WanRelaySignalGate.shouldProcess(type, roomId, roomIdentity.roomId)) return
       when (type) {
         "joined" -> {
-          if (message.optString("peerId") != peerId || joined) return
+          if (message.optString("peerId") != connectionPeerId || joined) return
           if (message.optString("relayProtocol") != RELAY_PROTOCOL || message.optInt("maxPacketBytes", 0) < MAX_PACKET_BYTES) {
-            fatal("WAN backend eski sürümde; binary relay desteği yok. Backend güncellenmeli.")
+            fatal("WAN sunucusu güncel ikili röle protokolünü desteklemiyor.", "RelayProtocolMismatch", errorCode = "OLD_RELAY_PROTOCOL")
             return
           }
-          val peers = readPeerIds(message.optJSONArray("peers"))
+          val peers = readPeerIds(message.optJSONArray("peers"), connectionPeerId)
           if (peers.size > MAX_REMOTE_PEERS) {
-            fatal("WAN odasında izin verilenden fazla eş var")
+            fatal("WAN odasında izin verilenden fazla eş var", "RoomPeerLimit", errorCode = "ROOM_FULL")
             return
           }
           joined = true
           peerIds.clear()
           peerIds.addAll(peers)
           reconnectAttempt = 0
-          publishReadiness(if (peerIds.isEmpty()) "WAN rölesi hazır; eş istasyonu bekleniyor" else "WAN eş istasyonları doğrulanıyor")
+          if (peerIds.isEmpty()) {
+            publishStatus(WanConnectionPhase.WAITING_FOR_PEER, "WSS rölesine katıldı; eş istasyonu bekleniyor")
+          } else {
+            publishStatus(WanConnectionPhase.VERIFYING_PEER, "WSS rölesine katıldı; ${peerIds.size} eşten doğrulanmış radyo heartbeat'i bekleniyor")
+          }
         }
         "peer-joined" -> {
           if (!joined) return
           val remote = message.optString("peerId")
-          if (remote.isNotBlank() && remote != peerId) {
+          if (remote.isNotBlank() && remote != connectionPeerId) {
             peerIds.add(remote)
             if (peerIds.size > MAX_REMOTE_PEERS) {
-              fatal("WAN odasında izin verilenden fazla eş var")
+              fatal("WAN odasında izin verilenden fazla eş var", "RoomPeerLimit", errorCode = "ROOM_FULL")
               return
             }
-            publishReadiness("WAN eş istasyonları doğrulanıyor")
+            publishStatus(WanConnectionPhase.VERIFYING_PEER, "WSS eş bulundu (${peerIds.size}); HMAC doğrulaması bekleniyor")
           }
         }
         "peer-left" -> {
           if (!joined) return
           peerIds.remove(message.optString("peerId"))
-          publishReadiness("WAN rölesi hazır; eş istasyonu bekleniyor")
+          if (peerIds.isEmpty()) publishStatus(WanConnectionPhase.WAITING_FOR_PEER, "WSS rölesine katıldı; eş istasyonu bekleniyor")
+          else publishStatus(WanConnectionPhase.VERIFYING_PEER, "WSS eşleri mevcut; HMAC doğrulaması bekleniyor")
         }
         "error" -> {
-          val code = message.optString("error", "signaling_error")
-          if (code == "room_full") fatal("WAN kanalı dolu; başka bir kanala geçin")
-          else if (code == "peer_exists") handleSocketFailure(socket, "WAN eski bağlantının kapanmasını bekliyor; otomatik tekrar denenecek")
-          else fatal("WAN oda katılımı reddedildi ($code)")
+          val code = safeServerErrorCode(message.optString("error", "signaling_error"))
+          when (code) {
+            "room_full" -> fatal("WAN kanalı dolu; başka bir kanalı deneyin", "RoomFull", errorCode = "ROOM_FULL", closeCode = 1008)
+            "peer_exists" -> handleSocketFailure(socket, "Eski WAN oturumu kapanıyor; yeni peer kimliğiyle yeniden denenecek", "PeerExists", closeCode = 1008, errorCode = "PEER_EXISTS")
+            "invalid_join" -> fatal("WAN oda katılımı reddedildi; iki telefondaki grup, port, kanal ve anahtar eşleşmesini kontrol edin", "InvalidJoin", errorCode = "INVALID_JOIN", closeCode = 1008)
+            else -> fatal("WAN oda katılımı reddedildi ($code)", "RelayJoinRejected", errorCode = code, closeCode = 1008)
+          }
         }
       }
     } catch (error: Exception) {
-      fatal(error.message ?: "WAN signaling yanıtı geçersiz")
+      fatal("WAN signaling yanıtı çözümlenemedi", safeErrorClass(error), errorCode = "INVALID_SIGNAL")
     }
   }
 
-  private fun readPeerIds(array: JSONArray?): Set<String> {
+  private fun readPeerIds(array: JSONArray?, connectionPeerId: String): Set<String> {
     if (array == null) return emptySet()
     val result = linkedSetOf<String>()
     for (index in 0 until array.length()) {
@@ -237,15 +272,17 @@ class WanRelayTransport(
         is JSONObject -> value.optString("peerId")
         else -> ""
       }
-      if (id.isNotBlank() && id != peerId) result.add(id)
+      if (id.isNotBlank() && id != connectionPeerId) result.add(id)
     }
     return result
   }
 
   private fun onDefaultNetworkChanged(networkKey: String) {
-    if (closed.get() || networkKey == defaultNetworkKey) return
+    if (closed.get()) return
+    val restart = shouldTriggerNetworkRestart(hasObservedDefaultNetwork, defaultNetworkKey, networkKey)
     defaultNetworkKey = networkKey
-    restartForNetworkChange()
+    hasObservedDefaultNetwork = true
+    if (restart) restartForNetworkChange()
   }
 
   private fun restartForNetworkChange() {
@@ -257,59 +294,124 @@ class WanRelayTransport(
     webSocket = null
     joined = false
     peerIds.clear()
-    setReady(false, "Ağ değişti; WAN yeniden bağlanıyor")
-    try { previous?.cancel() } catch (_: Exception) { }
+    ready = false
+    publishStatus(WanConnectionPhase.RETRYING, "Varsayılan ağ değişti; WAN yeniden bağlanıyor", errorCode = "NETWORK_CHANGED")
+    if (previous != null) {
+      try {
+        if (!previous.close(1000, "network changed")) previous.cancel()
+      } catch (_: Exception) {
+        try { previous.cancel() } catch (_: Exception) { }
+      }
+    }
     reconnectTask = executor.schedule({
       reconnectTask = null
       connect()
     }, NETWORK_CHANGE_SETTLE_MS, TimeUnit.MILLISECONDS)
   }
 
-  private fun handleSocketFailure(socket: WebSocket, detail: String) {
+  private fun handleSocketFailure(
+    socket: WebSocket,
+    detail: String,
+    errorClass: String,
+    httpStatus: Int? = null,
+    closeCode: Int? = null,
+    errorCode: String? = null,
+  ) {
     if (closed.get() || failed.get() || webSocket !== socket) return
     webSocket = null
     joined = false
     peerIds.clear()
-    setReady(false, "WAN yeniden bağlanıyor")
-    scheduleReconnect(detail)
+    ready = false
+    scheduleReconnect(detail, errorClass, httpStatus, closeCode, errorCode)
   }
 
-  private fun scheduleReconnect(detail: String) {
+  private fun scheduleReconnect(
+    detail: String,
+    errorClass: String,
+    httpStatus: Int? = null,
+    closeCode: Int? = null,
+    errorCode: String? = null,
+  ) {
     if (closed.get() || failed.get() || reconnectTask != null) return
     val exponent = reconnectAttempt.coerceAtMost(5)
     val baseDelay = minOf(MAX_RECONNECT_DELAY_MS, INITIAL_RECONNECT_DELAY_MS * (1L shl exponent))
     reconnectAttempt += 1
     val jitter = ThreadLocalRandom.current().nextLong(0, (baseDelay / 4).coerceAtLeast(1))
-    setReady(false, "WAN yeniden bağlanıyor · ${detail.take(90)}")
+    val attempt = reconnectAttempt
+    publishStatus(
+      WanConnectionPhase.RETRYING,
+      "WAN yeniden bağlanıyor · deneme #$attempt · $detail",
+      retryAttempt = attempt,
+      errorClass = errorClass,
+      httpStatus = httpStatus,
+      closeCode = closeCode,
+      errorCode = errorCode,
+    )
     reconnectTask = executor.schedule({
       reconnectTask = null
       connect()
     }, baseDelay + jitter, TimeUnit.MILLISECONDS)
   }
 
-  private fun publishReadiness(detail: String) {
-    val isPeerReady = joined && peerIds.isNotEmpty()
-    ready = isPeerReady
-    val status = when {
-      !joined -> detail
-      peerIds.isEmpty() -> "WAN rölesi hazır; eş istasyonu bekleniyor"
-      else -> "WAN hazır · WSS/Opus/16000/1/20ms"
-    }
-    onReadiness(isPeerReady, peerIds.size, status)
+  private fun publishStatus(
+    phase: WanConnectionPhase,
+    detail: String,
+    retryAttempt: Int = reconnectAttempt,
+    errorClass: String? = null,
+    httpStatus: Int? = null,
+    closeCode: Int? = null,
+    errorCode: String? = null,
+  ) {
+    ready = joined && peerIds.isNotEmpty() && phase != WanConnectionPhase.ERROR
+    onReadiness(
+      WanConnectionStatus(
+        phase = phase,
+        detail = detail.take(MAX_STATUS_DETAIL_CHARS),
+        relayPeerCount = peerIds.size,
+        retryAttempt = retryAttempt,
+        errorClass = errorClass,
+        httpStatus = httpStatus,
+        closeCode = closeCode,
+        errorCode = errorCode,
+      ),
+    )
   }
 
-  private fun setReady(value: Boolean, detail: String) {
-    ready = value
-    onReadiness(value, peerIds.size, detail)
-  }
-
-  private fun fatal(detail: String) {
+  private fun fatal(
+    detail: String,
+    errorClass: String,
+    httpStatus: Int? = null,
+    closeCode: Int? = null,
+    errorCode: String? = null,
+  ) {
     if (closed.get() || !failed.compareAndSet(false, true)) return
     ready = false
-    onReadiness(false, peerIds.size, detail)
+    publishStatus(
+      WanConnectionPhase.ERROR,
+      detail,
+      errorClass = errorClass,
+      httpStatus = httpStatus,
+      closeCode = closeCode,
+      errorCode = errorCode,
+    )
     onFailure(detail)
     close()
   }
+
+  private fun safeErrorClass(error: Throwable): String = error.javaClass.simpleName
+    .takeIf { it.matches(Regex("[A-Za-z][A-Za-z0-9_]{0,63}")) }
+    ?: "NetworkError"
+
+  private fun safeErrorDetail(error: Throwable, httpStatus: Int?): String = when (error) {
+    is UnknownHostException -> "DNS sunucu adresini çözemedi"
+    is SSLException -> "TLS el sıkışması başarısız"
+    is SocketTimeoutException -> "WSS bağlantı zaman aşımı"
+    is ConnectException -> "WSS sunucusuna bağlantı kurulamadı"
+    else -> if (httpStatus != null) "WSS bağlantısı başarısız (HTTP $httpStatus)" else "WSS bağlantısı başarısız (${safeErrorClass(error)})"
+  }
+
+  private fun safeServerErrorCode(value: String): String =
+    value.takeIf { it.matches(Regex("[A-Za-z0-9_-]{1,40}")) } ?: "signaling_error"
 
   private fun post(action: () -> Unit) {
     if (closed.get()) return
@@ -351,9 +453,10 @@ class WanRelayTransport(
     private const val NETWORK_CHANGE_SETTLE_MS = 450L
     private const val INITIAL_RECONNECT_DELAY_MS = 1_000L
     private const val MAX_RECONNECT_DELAY_MS = 30_000L
+    private const val MAX_STATUS_DETAIL_CHARS = 180
 
     private fun websocketUrl(base: String): String {
-      val uri = URI(base)
+      val uri = java.net.URI(base)
       val scheme = if (uri.scheme.equals("https", true)) "wss" else "ws"
       val authority = buildString {
         append(uri.host)

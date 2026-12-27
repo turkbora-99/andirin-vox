@@ -3,17 +3,20 @@ import * as Clipboard from "expo-clipboard";
 import * as Haptics from "expo-haptics";
 import * as Location from "expo-location";
 import * as SecureStore from "expo-secure-store";
+import Constants from "expo-constants";
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type PropsWithChildren } from "react";
 import { AppState, Linking, PermissionsAndroid, Platform } from "react-native";
 import { utf8ToBytes } from "@noble/hashes/utils";
 
 import { getApiBaseUrl } from "@/constants/oauth";
 import { getNativeRadio } from "@/lib/vox-radio";
+import { buildWanDiagnostics } from "@/lib/wan-diagnostics";
+import { hasVerifiedRadioPeer, shouldUpdateConnectionDetail } from "@/lib/wan-status";
 import { retainActiveLiveLocations, retainFreshActiveLiveLocations, type LivePeerLocation } from "@/lib/live-location";
 import { hasValidCommonKey, MIN_COMMON_KEY_BYTES } from "@/lib/radio-key";
 import { hasAvailableWanRelayTransport, normalizePersistedNetworkMode, normalizeNetworkMode, requiresEncryption, requiresWanRelay, requiresWanRelayAvailability, type NetworkMode } from "@/lib/network-mode";
 import { PttStateMachine, type PttState } from "@/src/ptt/state-machine";
-import type { VoxRadioLocation, VoxRadioMessage, WifiStatus } from "@/modules/vox-radio/src/VoxRadio.types";
+import type { VoxRadioLocation, VoxRadioMessage, VoxRadioStatus, WifiStatus } from "@/modules/vox-radio/src/VoxRadio.types";
 
 type ConnectionMode = "disconnected" | "native" | "demo";
 type RadioSettings = { alias: string; stationId: string; group: string; port: number; channel: number; encryptionEnabled: boolean; networkMode: NetworkMode };
@@ -65,6 +68,7 @@ type RadioContextValue = {
   connected: boolean;
   localReady: boolean;
   connectionDetail: string;
+  connectionStatus: VoxRadioStatus | null;
   nativeAvailable: boolean;
   pttState: PttState;
   currentSpeaker: string | null;
@@ -91,6 +95,7 @@ type RadioContextValue = {
   startLiveLocation: () => Promise<void>;
   stopLiveLocation: () => void;
   copyLocation: (location?: SharedLocation | null) => Promise<void>;
+  copyConnectionDiagnostics: () => Promise<void>;
   openLocation: (location: SharedLocation) => Promise<void>;
   markMessagesRead: () => void;
 };
@@ -106,6 +111,7 @@ export function RadioProvider({ children }: PropsWithChildren) {
   const [connected, setConnected] = useState(false);
   const [localReady, setLocalReady] = useState(false);
   const [connectionDetail, setConnectionDetail] = useState("");
+  const [connectionStatus, setConnectionStatus] = useState<VoxRadioStatus | null>(null);
   const [pttState, setPttState] = useState<PttState>("IDLE");
   const [currentSpeaker, setCurrentSpeaker] = useState<string | null>(null);
   const [lastSpeaker, setLastSpeaker] = useState<string | null>(null);
@@ -121,6 +127,7 @@ export function RadioProvider({ children }: PropsWithChildren) {
   const [currentLocation, setCurrentLocation] = useState<SharedLocation | null>(null);
   const [toast, setToast] = useState<string | null>(null);
   const toastCallback = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const hasVerifiedPeerRef = useRef(false);
   const machine = useRef(new PttStateMachine(DEFAULTS.stationId));
 
   const showToast = useCallback((message: string) => {
@@ -176,7 +183,8 @@ export function RadioProvider({ children }: PropsWithChildren) {
       if (state === "active") refreshNetworkStatus();
     });
     const statusSub = native.addListener("onStatus", (event) => {
-      setConnectionDetail(event.detail);
+      setConnectionStatus(event);
+      if (shouldUpdateConnectionDetail(event)) setConnectionDetail(event.detail);
       if (validPttState(event.state)) setPttState(event.state);
       setCurrentSpeaker(event.connected ? event.speakerName ?? event.speakerId ?? null : null);
       if (event.connected && event.speakerId) {
@@ -187,12 +195,12 @@ export function RadioProvider({ children }: PropsWithChildren) {
       if (event.state === "TRANSMITTING") setTxStartedAt((current) => current ?? Date.now());
       else if (validPttState(event.state)) setTxStartedAt(null);
       setConnected(event.connected);
-      if (event.state === "CONNECTING") setLocalReady(false);
-      const multicastPathReady = event.detail.startsWith("Multicast taşıması açık");
-      if (event.connected && event.state === "IDLE" && (multicastPathReady || event.detail.startsWith("WAN hazır ·") || event.detail.startsWith("HYBRID ·"))) {
-        setLocalReady(true);
-        showToast(multicastPathReady ? "Yerel multicast yolu açık; doğrulanmış eş bulunana kadar mesaj/PTT gönderilmez." : event.detail.startsWith("WAN hazır ·") ? "WAN rölesinde eş bulundu; radyo istasyonu doğrulanıyor." : "Hibrit taşıma yolu açık; doğrulanmış eş bekleniyor.");
+      const peerReady = hasVerifiedRadioPeer(event);
+      if (event.state === "CONNECTING" || event.state === "ERROR" || !event.connected || event.verifiedPeerCount != null) {
+        setLocalReady(peerReady);
       }
+      if (peerReady && !hasVerifiedPeerRef.current) showToast(`HMAC doğrulamalı eş bulundu (${event.verifiedPeerCount}); radyo hazır.`);
+      hasVerifiedPeerRef.current = peerReady;
       if (event.state === "ERROR" || !event.connected) {
         setLocalReady(false);
         machine.current.endTransmit();
@@ -200,7 +208,7 @@ export function RadioProvider({ children }: PropsWithChildren) {
         setCurrentSpeaker(null);
         setTxStartedAt(null);
         if (!event.connected) {
-          setConnectionDetail("Oturum kapalı");
+          setConnectionDetail(event.detail || "Oturum kapalı");
           setStations([]);
           setLiveLocations({});
           setLocationSharing(false);
@@ -327,6 +335,8 @@ export function RadioProvider({ children }: PropsWithChildren) {
       setConnectionMode("native");
       setConnected(true);
       setLocalReady(false);
+      setConnectionStatus(null);
+      hasVerifiedPeerRef.current = false;
       setConnectionDetail(settings.networkMode === "LAN" ? "Yerel taşıma başlatılıyor" : "WAN internet rölesine bağlanıyor");
       setPttState("IDLE");
       showToast(settings.networkMode === "LAN" ? "Yerel radyo servisi başlatılıyor…" : "İnternet rölesi başlatılıyor…");
@@ -483,6 +493,32 @@ export function RadioProvider({ children }: PropsWithChildren) {
     showToast("Koordinatlar panoya kopyalandı.");
   }, [currentLocation, showToast]);
 
+  const copyConnectionDiagnostics = useCallback(async () => {
+    const diagnostics = buildWanDiagnostics({
+      timestampUtc: new Date().toISOString(),
+      appVersion: Constants.expoConfig?.version ?? "unknown",
+      mode: settings.networkMode,
+      networkType: wifiStatus?.networkType ?? "UNKNOWN",
+      phase: connectionStatus?.phase ?? null,
+      httpStatus: connectionStatus?.httpStatus ?? null,
+      closeCode: connectionStatus?.closeCode ?? null,
+      errorCode: connectionStatus?.errorCode ?? null,
+      retryAttempt: connectionStatus?.retryAttempt ?? null,
+      relayPeerCount: connectionStatus?.relayPeerCount ?? null,
+      verifiedPeerCount: stations.length,
+      apiBaseUrl: getApiBaseUrl(),
+      group: settings.group,
+      port: settings.port,
+      channel: settings.channel,
+    });
+    try {
+      await Clipboard.setStringAsync(JSON.stringify(diagnostics, null, 2));
+      showToast("Güvenli tanılama kopyalandı; anahtar ve oda kimliği içermez.");
+    } catch {
+      showToast("Tanılama panoya kopyalanamadı.");
+    }
+  }, [connectionStatus, settings, showToast, stations.length, wifiStatus]);
+
   const openLocation = useCallback(async (location: SharedLocation) => {
     const label = encodeURIComponent(formatCoordinates(location.latitude, location.longitude));
     const url = Platform.OS === "android" ? `geo:${location.latitude},${location.longitude}?q=${location.latitude},${location.longitude}(${label})` : `https://www.openstreetmap.org/?mlat=${location.latitude}&mlon=${location.longitude}#map=16/${location.latitude}/${location.longitude}`;
@@ -493,10 +529,10 @@ export function RadioProvider({ children }: PropsWithChildren) {
 
   const value = useMemo<RadioContextValue>(() => ({
     settings, setSettings, channelSecret, setChannelSecret, saveSettings,
-    connectionMode, connected, localReady, connectionDetail, nativeAvailable, pttState, currentSpeaker, lastSpeaker, txStartedAt, unreadCount, stations, wifiStatus, liveLocations, locationSharing, locationSharingPending, audioTelemetry, messages, currentLocation,
+    connectionMode, connected, localReady, connectionDetail, connectionStatus, nativeAvailable, pttState, currentSpeaker, lastSpeaker, txStartedAt, unreadCount, stations, wifiStatus, liveLocations, locationSharing, locationSharingPending, audioTelemetry, messages, currentLocation,
     toast, showToast, dismissToast, connect, disconnect, beginTalk, endTalk, sendText,
-    shareCurrentLocation, startLiveLocation, stopLiveLocation, copyLocation, openLocation, markMessagesRead,
-  }), [settings, channelSecret, saveSettings, connectionMode, connected, localReady, connectionDetail, nativeAvailable, pttState, currentSpeaker, lastSpeaker, txStartedAt, unreadCount, stations, wifiStatus, liveLocations, locationSharing, locationSharingPending, audioTelemetry, messages, currentLocation, toast, showToast, dismissToast, connect, disconnect, beginTalk, endTalk, sendText, shareCurrentLocation, startLiveLocation, stopLiveLocation, copyLocation, openLocation, markMessagesRead]);
+    shareCurrentLocation, startLiveLocation, stopLiveLocation, copyLocation, copyConnectionDiagnostics, openLocation, markMessagesRead,
+  }), [settings, channelSecret, saveSettings, connectionMode, connected, localReady, connectionDetail, connectionStatus, nativeAvailable, pttState, currentSpeaker, lastSpeaker, txStartedAt, unreadCount, stations, wifiStatus, liveLocations, locationSharing, locationSharingPending, audioTelemetry, messages, currentLocation, toast, showToast, dismissToast, connect, disconnect, beginTalk, endTalk, sendText, shareCurrentLocation, startLiveLocation, stopLiveLocation, copyLocation, copyConnectionDiagnostics, openLocation, markMessagesRead]);
 
   return <RadioContext.Provider value={value}>{children}</RadioContext.Provider>;
 }

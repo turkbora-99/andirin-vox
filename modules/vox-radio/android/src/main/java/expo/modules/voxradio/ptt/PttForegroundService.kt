@@ -40,6 +40,9 @@ import expo.modules.voxradio.network.HybridAudioPayload
 import expo.modules.voxradio.network.RadioTransport
 import expo.modules.voxradio.network.UdpRadioTransport
 import expo.modules.voxradio.network.WanRelayTransport
+import expo.modules.voxradio.network.WanConnectionStatus
+import expo.modules.voxradio.network.isStationIdConflict
+import expo.modules.voxradio.network.shouldReportStationIdConflict
 import expo.modules.voxradio.protocol.FrameType
 import expo.modules.voxradio.protocol.PacketReplayGuard
 import expo.modules.voxradio.protocol.RadioPacket
@@ -110,6 +113,7 @@ class PttForegroundService : Service() {
 
   @Volatile private var transports: List<RadioTransport> = emptyList()
   @Volatile private var wanTransport: WanRelayTransport? = null
+  @Volatile private var lastWanStatus: WanConnectionStatus? = null
   @Volatile private var running = false
   @Volatile private var audioRecord: AudioRecord? = null
   @Volatile private var audioTrack: AudioTrack? = null
@@ -129,6 +133,7 @@ class PttForegroundService : Service() {
   @Volatile private var currentState = "IDLE"
   @Volatile private var txStartedElapsedMs = 0L
   @Volatile private var lastAudioLevelEmitMs = 0L
+  private var lastStationConflictWarningElapsedMs = 0L
   private var pttStateMachine: PttStateMachine? = null
 
   private var groupAddress = "239.255.42.1"
@@ -305,6 +310,8 @@ class PttForegroundService : Service() {
     }
     codec = wanCodec ?: PassThroughOpusCodec()
     require(senderId.isNotEmpty()) { "Station ID is required" }
+    lastWanStatus = null
+    lastStationConflictWarningElapsedMs = 0L
     sessionId = secureRandom.nextInt().toLong() and 0xffffffffL
     sequences.values.forEach { it.set(0) }
     replayGuard.reset()
@@ -350,8 +357,8 @@ class PttForegroundService : Service() {
             channel = channel,
             secret = secret.copyOf(),
             onPacket = { bytes -> postService { handleDatagram(bytes, PacketTransport.WAN) } },
-              onReadiness = { _, _, detail -> postService {
-                if (running) updateTransportStatus(detail)
+            onReadiness = { status -> postService {
+              if (running) updateTransportStatus(status)
             } },
             onFailure = { message -> wan?.let { failed -> postService { handleTransportFailure(failed, message) } } },
           )
@@ -392,23 +399,31 @@ class PttForegroundService : Service() {
     }
   }
 
-  private fun updateTransportStatus(fallbackDetail: String? = null) {
+  private fun updateTransportStatus(nextWanStatus: WanConnectionStatus? = null) {
     if (!running) return
-    val udpReady = transports.any { it is UdpRadioTransport }
+    if (nextWanStatus != null) lastWanStatus = nextWanStatus
+    val wanStatus = lastWanStatus
+    val udpReady = transports.any { it is UdpRadioTransport && it.isReady }
     val wanReady = transports.any { it === wanTransport } && wanTransport?.isReady == true
+    val anyTransportReady = udpReady || wanReady
+    val verifiedPeerReady = anyTransportReady && stations.isNotEmpty()
     val (state, detail) = when (networkMode) {
-      "LAN" -> if (udpReady) "IDLE" to "Multicast taşıması açık · doğrulanmış eş aranıyor" else "CONNECTING" to (fallbackDetail ?: "Yerel multicast bekleniyor")
-      "WAN" -> if (wanReady) "IDLE" to (fallbackDetail ?: "WAN hazır · WSS/Opus/16000/1/20ms") else "CONNECTING" to (fallbackDetail ?: "WAN eş istasyonu bekleniyor")
+      "LAN" -> if (verifiedPeerReady) "IDLE" to "LAN hazır · ${stations.size} HMAC doğrulanmış eş" else "CONNECTING" to if (udpReady) "Multicast açık · HMAC doğrulanmış istasyon bekleniyor" else "Yerel multicast bekleniyor"
+      "WAN" -> when {
+        verifiedPeerReady -> "IDLE" to "WAN hazır · ${stations.size} HMAC doğrulanmış eş"
+        wanReady -> "CONNECTING" to (wanStatus?.detail ?: "WSS rölesi açık · HMAC doğrulanmış istasyon bekleniyor")
+        else -> "CONNECTING" to (wanStatus?.detail ?: "WAN rölesine bağlanılıyor")
+      }
       else -> when {
-        udpReady && wanReady -> "IDLE" to "HYBRID · LAN + WAN hazır"
-        udpReady -> "IDLE" to "HYBRID · LAN hazır; WAN eş istasyonu bekleniyor"
-        wanReady -> "IDLE" to "HYBRID · WAN hazır; LAN kullanılamıyor"
-        transports.isNotEmpty() -> "CONNECTING" to (fallbackDetail ?: "HYBRID · kullanılabilir eş yolu bekleniyor")
-        else -> "CONNECTING" to (fallbackDetail ?: "HYBRID · taşıma yolu bekleniyor")
+        verifiedPeerReady && udpReady && wanReady -> "IDLE" to "HYBRID hazır · LAN + WAN · ${stations.size} HMAC doğrulanmış eş"
+        verifiedPeerReady && udpReady -> "IDLE" to "HYBRID hazır · LAN · ${stations.size} HMAC doğrulanmış eş"
+        verifiedPeerReady && wanReady -> "IDLE" to "HYBRID hazır · WAN · ${stations.size} HMAC doğrulanmış eş"
+        anyTransportReady -> "CONNECTING" to (wanStatus?.detail ?: "Taşıma açık · HMAC doğrulanmış istasyon bekleniyor")
+        else -> "CONNECTING" to (wanStatus?.detail ?: "HYBRID · kullanılabilir taşıma yolu bekleniyor")
       }
     }
-    RadioRuntimeState.transportReady = PeerReadiness.isReady(transports.any { it.isReady }, stations.size)
-    emitStatus(state, detail)
+    RadioRuntimeState.transportReady = PeerReadiness.isReady(anyTransportReady, stations.size)
+    emitStatus(state, detail, wanStatus)
     updateNotification("Kanal $channel · $detail")
   }
 
@@ -709,7 +724,16 @@ class PttForegroundService : Service() {
   private fun handleDatagram(bytes: ByteArray, source: PacketTransport) {
     if (!running) return
     val packet = RadioProtocol.decode(bytes, secret, encryptionEnabled) ?: return
-    if (packet.channel != channel || packet.senderId == senderId) return
+    if (packet.channel != channel) return
+    if (isStationIdConflict(senderId, sessionId, packet.senderId, packet.sessionId)) {
+      val now = SystemClock.elapsedRealtime()
+      if (shouldReportStationIdConflict(now, lastStationConflictWarningElapsedMs)) {
+        lastStationConflictWarningElapsedMs = now
+        emitStatus("WARNING", "İstasyon kimliği çakıştı; diğer cihazda farklı çağrı kodu kullanın", lastWanStatus, "STATION_ID_CONFLICT")
+      }
+      return
+    }
+    if (packet.senderId == senderId) return
     if (!replayGuard.accept(packet.senderId, packet.sessionId, packet.type, packet.sequence)) return
     markStationSeen(packet.senderId)
     val stateMachine = pttStateMachine ?: return
@@ -926,12 +950,14 @@ class PttForegroundService : Service() {
   }
 
   private fun publishStations() {
+    val previousVerifiedPeerCount = stations.size
     val now = SystemClock.elapsedRealtime()
     stations.entries.removeIf { now - it.value.lastSeenElapsedMs > STATION_TIMEOUT_MS }
     RadioRuntimeState.transportReady = PeerReadiness.isReady(transports.any { it.isReady }, stations.size)
     RadioEventHub.emit("onStations", mapOf("stations" to stations.map { (id, presence) -> mapOf(
       "senderId" to id, "lastSeenMs" to presence.lastSeenMs, "rttMs" to presence.rttMs,
     ) }))
+    if (previousVerifiedPeerCount != stations.size) updateTransportStatus()
   }
 
   private fun emitAudioLevel(frame: ByteArray) {
@@ -1230,7 +1256,7 @@ class PttForegroundService : Service() {
     emitStatus(state, if (speakerName.isNullOrBlank()) "Kanal $channel" else speakerName)
   }
 
-  private fun emitStatus(state: String, detail: String) {
+  private fun emitStatus(state: String, detail: String, wanStatus: WanConnectionStatus? = lastWanStatus, errorCode: String? = null) {
     if (state != "WARNING") {
       currentState = state
       RadioRuntimeState.status = state
@@ -1242,6 +1268,15 @@ class PttForegroundService : Service() {
       "speakerName" to activeSpeakerName,
       "channel" to channel,
       "connected" to running,
+      "phase" to wanStatus?.phase?.name,
+      "networkDetail" to wanStatus?.detail,
+      "relayPeerCount" to wanStatus?.relayPeerCount,
+      "verifiedPeerCount" to stations.size,
+      "retryAttempt" to wanStatus?.retryAttempt,
+      "errorClass" to wanStatus?.errorClass,
+      "httpStatus" to wanStatus?.httpStatus,
+      "closeCode" to wanStatus?.closeCode,
+      "errorCode" to (errorCode ?: wanStatus?.errorCode),
     ))
   }
 

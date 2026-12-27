@@ -20,6 +20,8 @@ export default function RadioScreen() {
     connected,
     connectionMode,
     localReady,
+    connectionDetail,
+    connectionStatus,
     nativeAvailable,
     pttState,
     currentSpeaker,
@@ -296,12 +298,12 @@ export default function RadioScreen() {
           </View>
         </Panel>
 
-        <ActiveStations stations={stations} connected={connected} localReady={localReady} connectionMode={connectionMode} networkMode={settings.networkMode} wifiStatus={wifiStatus} />
+        <ActiveStations stations={stations} connected={connected} localReady={localReady} connectionMode={connectionMode} networkMode={settings.networkMode} wifiStatus={wifiStatus} connectionStatus={connectionStatus} />
 
         <Panel style={styles.connectionPanel}>
           <View style={styles.connectionCopy}>
-            <Text style={styles.sectionTitle}>{connected ? connectionMode === "native" ? serviceStarting ? "Ağ taşımasına bağlanıyor / eş bekleniyor" : stations.length > 0 ? `${stations.length} eş bulundu` : settings.networkMode === "LAN" ? "LAN oturumu açık · eş aranıyor" : settings.networkMode === "HYBRID" ? "Hibrit oturum açık · eş aranıyor" : "WAN oturumu açık · eş aranıyor" : "Demo açık · gerçek ağ yok" : "Oturum kapalı"}</Text>
-            <Text style={styles.panelCaption}>{connected ? `${settings.networkMode === "LAN" ? `${settings.group}:${settings.port} · yerel multicast` : settings.networkMode === "HYBRID" ? "yerel multicast + WSS internet rölesi" : "WSS internet rölesi"} · ${connectionMode === "native" ? "native" : "önizleme"}` : requiresWanRelay(settings.networkMode) ? "WAN için güncel binary relay backend'i ve internet bağlantısı gerekir; eski backend hazır sayılmaz." : "Yerel kanala katılmak için oturum açın."}</Text>
+            <Text style={styles.sectionTitle}>{connectionStatus?.state === "ERROR" ? "Bağlantı hatası" : connected ? connectionMode === "native" ? serviceStarting ? "Ağ taşımasına bağlanıyor / eş bekleniyor" : stations.length > 0 ? `${stations.length} eş bulundu` : settings.networkMode === "LAN" ? "LAN oturumu açık · eş aranıyor" : settings.networkMode === "HYBRID" ? "Hibrit oturum açık · eş aranıyor" : "WAN oturumu açık · eş aranıyor" : "Demo açık · gerçek ağ yok" : "Oturum kapalı"}</Text>
+            <Text style={styles.panelCaption}>{connectionStatus?.state === "ERROR" ? connectionStatus.detail : connected ? connectionDetail || `${settings.networkMode === "LAN" ? `${settings.group}:${settings.port} · yerel multicast` : settings.networkMode === "HYBRID" ? "yerel multicast + WSS internet rölesi" : "WSS internet rölesi"} · ${connectionMode === "native" ? "native" : "önizleme"}` : requiresWanRelay(settings.networkMode) ? "WAN için güncel binary relay backend'i ve internet bağlantısı gerekir; eski backend hazır sayılmaz." : "Yerel kanala katılmak için oturum açın."}</Text>
           </View>
           <Pressable accessibilityRole="button" accessibilityLabel={connected ? "Radyo oturumunu kapat" : "Radyo oturumunu aç"} onPress={toggleConnection} style={[styles.connectionButton, connected && styles.disconnectButton]}>
             <Ionicons name={connected ? "power" : "flash-outline"} size={17} color={connected ? Vox.coral : Vox.background} />

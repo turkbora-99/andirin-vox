@@ -4,7 +4,7 @@ import { ScrollView, StyleSheet, Text, View } from "react-native";
 
 import { Vox } from "@/constants/vox-theme";
 import type { StationTelemetry } from "@/lib/radio-context";
-import type { WifiStatus } from "@/modules/vox-radio/src/VoxRadio.types";
+import type { VoxRadioStatus, WifiStatus } from "@/modules/vox-radio/src/VoxRadio.types";
 import { Panel } from "@/components/vox/ui";
 
 type Props = {
@@ -14,6 +14,7 @@ type Props = {
   connectionMode: "disconnected" | "native" | "demo";
   networkMode: "LAN" | "WAN" | "HYBRID";
   wifiStatus: WifiStatus | null;
+  connectionStatus: VoxRadioStatus | null;
   compact?: boolean;
 };
 
@@ -35,7 +36,7 @@ function getNetworkLabel(status: WifiStatus | null) {
   return "İNTERNET DOĞRULANDI";
 }
 
-function getSessionLabel({ connected, localReady, connectionMode, networkMode, wifiStatus, stations }: Props) {
+function getSessionLabel({ connected, localReady, connectionMode, networkMode, wifiStatus, stations, connectionStatus }: Props) {
   if (connectionMode === "demo") return "Önizleme · gerçek LAN eşleri gösterilmez.";
   if (connectionMode !== "native" || !connected) {
     return wifiStatus?.internetValidated
@@ -43,6 +44,8 @@ function getSessionLabel({ connected, localReady, connectionMode, networkMode, w
       : "İnternet doğrulanmadı; çevrimiçi eş aranamaz.";
   }
   if (!localReady) {
+    if (connectionStatus?.state === "ERROR") return connectionStatus.detail;
+    if (connectionStatus?.phase && connectionStatus.phase !== "READY") return connectionStatus.networkDetail || connectionStatus.detail;
     if (networkMode === "LAN") return "LAN taşıması bekleniyor; internet rölesi kullanılmıyor.";
     return wifiStatus?.internetValidated ? "WAN yeniden bağlanıyor veya doğrulanmış eş bekliyor." : "İnternet bağlantısı yok; ağ geri gelince yeniden bağlanmayı dener.";
   }

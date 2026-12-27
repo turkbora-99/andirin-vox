@@ -18,7 +18,7 @@ function timeLabel(timestampMs: number) {
 
 export default function MessagesScreen() {
   const [draft, setDraft] = useState("");
-  const { messages, connected, connectionMode, settings, pttState, stations, wifiStatus, localReady, sendText, openLocation, copyLocation, toast, dismissToast, showToast, markMessagesRead } = useRadio();
+  const { messages, connected, connectionMode, settings, pttState, stations, wifiStatus, localReady, connectionStatus, sendText, openLocation, copyLocation, toast, dismissToast, showToast, markMessagesRead } = useRadio();
   const orderedMessages = useMemo(() => [...messages].reverse(), [messages]);
 
   useFocusEffect(useCallback(() => {
@@ -77,7 +77,7 @@ export default function MessagesScreen() {
         </View>
       ) : null}
 
-      <ActiveStations stations={stations} connected={connected} localReady={localReady} connectionMode={connectionMode} networkMode={settings.networkMode} wifiStatus={wifiStatus} compact />
+      <ActiveStations stations={stations} connected={connected} localReady={localReady} connectionMode={connectionMode} networkMode={settings.networkMode} wifiStatus={wifiStatus} connectionStatus={connectionStatus} compact />
 
       <View style={styles.templateSection}>
         <View style={styles.templateHeader}>
