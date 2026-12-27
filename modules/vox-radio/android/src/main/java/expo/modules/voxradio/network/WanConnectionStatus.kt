@@ -12,6 +12,11 @@ enum class WanConnectionPhase {
   ERROR,
 }
 
+enum class WanNetworkBinding {
+  ACTIVE_NETWORK,
+  PROCESS_DEFAULT,
+}
+
 data class WanConnectionStatus(
   val phase: WanConnectionPhase,
   val detail: String,
@@ -21,4 +26,5 @@ data class WanConnectionStatus(
   val httpStatus: Int? = null,
   val closeCode: Int? = null,
   val errorCode: String? = null,
+  val networkBinding: WanNetworkBinding = WanNetworkBinding.PROCESS_DEFAULT,
 )

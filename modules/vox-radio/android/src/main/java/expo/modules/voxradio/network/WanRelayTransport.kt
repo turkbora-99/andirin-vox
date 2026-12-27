@@ -4,16 +4,13 @@ import android.content.Context
 import android.net.ConnectivityManager
 import android.net.Network
 import android.os.Build
-import java.net.ConnectException
-import java.net.SocketTimeoutException
-import java.net.UnknownHostException
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.ThreadLocalRandom
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
-import javax.net.ssl.SSLException
+import okhttp3.Dns
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
@@ -45,33 +42,20 @@ class WanRelayTransport(
   private val peerIdGenerator = WanPeerIdGenerator()
   private val closed = AtomicBoolean(false)
   private val failed = AtomicBoolean(false)
+  private val connectivityManager = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+  @Volatile private var activeNetwork: Network? = null
+  @Volatile private var clientNetworkKey: String? = null
+  @Volatile private var client: OkHttpClient = buildClient(null)
   private val executor: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor { task ->
     Thread(task, "andirinvox-wan-relay").apply { isDaemon = true }
   }
-  private val client = OkHttpClient.Builder()
-    .connectTimeout(12, TimeUnit.SECONDS)
-    .readTimeout(0, TimeUnit.MILLISECONDS)
-    .writeTimeout(12, TimeUnit.SECONDS)
-    .pingInterval(20, TimeUnit.SECONDS)
-    .followRedirects(false)
-    .followSslRedirects(false)
-    .build()
-  private val connectivityManager = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
   private val networkCallback = object : ConnectivityManager.NetworkCallback() {
     override fun onAvailable(network: Network) {
-      val networkKey = network.toString()
-      post { onDefaultNetworkChanged(networkKey) }
+      post { onDefaultNetworkChanged(network) }
     }
 
     override fun onLost(network: Network) {
-      val networkKey = network.toString()
-      post {
-        if (defaultNetworkKey == networkKey) {
-          defaultNetworkKey = null
-          // Keep the observed flag set: the next available network is a real transition.
-          restartForNetworkChange()
-        }
-      }
+      post { onDefaultNetworkLost(network) }
     }
   }
 
@@ -97,7 +81,9 @@ class WanRelayTransport(
           val active = connectivityManager.activeNetwork
           if (active != null) {
             defaultNetworkKey = active.toString()
+            activeNetwork = active
             hasObservedDefaultNetwork = true
+            replaceClientForNetwork(active)
           }
         } catch (_: Exception) {
           // If the snapshot is unavailable, onDefaultNetworkChanged treats the first callback as initialization.
@@ -135,7 +121,8 @@ class WanRelayTransport(
     publishStatus(WanConnectionPhase.CONNECTING, "WSS bağlantısı kuruluyor")
 
     val request = Request.Builder().url(signalingUrl).build()
-    val candidate = client.newWebSocket(request, object : WebSocketListener() {
+    val connectionClient = client
+    val candidate = connectionClient.newWebSocket(request, object : WebSocketListener() {
       override fun onOpen(socket: WebSocket, response: Response) {
         post {
           if (webSocket !== socket || closed.get()) return@post
@@ -171,17 +158,16 @@ class WanRelayTransport(
         post {
           val status = response?.code
           if (webSocket !== socket || closed.get()) return@post
-          val errorClass = safeErrorClass(error)
+          val failure = classifyWanFailure(error, status)
           if (status != null && status in 400..499 && status != 408 && status != 429) {
             val detail = when (status) {
               401, 403 -> "WAN rölesi erişimi reddedildi (HTTP $status)."
               404 -> "WAN röle uç noktası bulunamadı (HTTP 404); sunucu yayın yolunu kontrol edin."
               else -> "WAN signaling el sıkışması reddedildi (HTTP $status)."
             }
-            fatal(detail, errorClass, httpStatus = status, errorCode = "HTTP_$status")
+            fatal(detail, failure.errorClass, httpStatus = status, errorCode = failure.errorCode)
           } else {
-            val detail = safeErrorDetail(error, status)
-            handleSocketFailure(socket, detail, errorClass, httpStatus = status)
+            handleSocketFailure(socket, failure.detail, failure.errorClass, httpStatus = status, errorCode = failure.errorCode)
           }
         }
       }
@@ -193,6 +179,7 @@ class WanRelayTransport(
             "WSS bağlantısı kapandı (close code $code)",
             errorClass = "WebSocketClosed",
             closeCode = code,
+            errorCode = "WSS_CLOSED",
           )
         }
       }
@@ -258,7 +245,7 @@ class WanRelayTransport(
         }
       }
     } catch (error: Exception) {
-      fatal("WAN signaling yanıtı çözümlenemedi", safeErrorClass(error), errorCode = "INVALID_SIGNAL")
+      fatal("WAN signaling yanıtı çözümlenemedi", classifyWanFailure(error).errorClass, errorCode = "INVALID_SIGNAL")
     }
   }
 
@@ -277,12 +264,58 @@ class WanRelayTransport(
     return result
   }
 
-  private fun onDefaultNetworkChanged(networkKey: String) {
+  private fun onDefaultNetworkChanged(network: Network) {
     if (closed.get()) return
+    val networkKey = network.toString()
     val restart = shouldTriggerNetworkRestart(hasObservedDefaultNetwork, defaultNetworkKey, networkKey)
+    val routeChanged = clientNetworkKey != networkKey
     defaultNetworkKey = networkKey
+    activeNetwork = network
     hasObservedDefaultNetwork = true
-    if (restart) restartForNetworkChange()
+    if (routeChanged) replaceClientForNetwork(network)
+    // If the initial callback arrived after a socket was created, move that socket onto the
+    // reported default network even though the callback itself is initialization, not a transition.
+    if (restart || (routeChanged && (webSocket != null || reconnectTask != null))) restartForNetworkChange()
+  }
+
+  private fun onDefaultNetworkLost(network: Network) {
+    if (closed.get() || defaultNetworkKey != network.toString()) return
+    defaultNetworkKey = null
+    activeNetwork = null
+    val hasConnection = webSocket != null || reconnectTask != null
+    replaceClientForNetwork(null)
+    // Let the process-default client retry while Android selects a replacement default network.
+    if (hasConnection) restartForNetworkChange()
+  }
+
+  private fun replaceClientForNetwork(network: Network?) {
+    val nextKey = network?.toString()
+    if (clientNetworkKey == nextKey) return
+    val previous = client
+    client = buildClient(network)
+    clientNetworkKey = nextKey
+    closeClient(previous)
+  }
+
+  private fun buildClient(network: Network?): OkHttpClient {
+    val builder = OkHttpClient.Builder()
+      .connectTimeout(12, TimeUnit.SECONDS)
+      .readTimeout(0, TimeUnit.MILLISECONDS)
+      .writeTimeout(12, TimeUnit.SECONDS)
+      .pingInterval(20, TimeUnit.SECONDS)
+      .followRedirects(false)
+      .followSslRedirects(false)
+    if (network != null) {
+      builder.socketFactory(network.socketFactory)
+      builder.dns(Dns { hostname -> network.getAllByName(hostname).toList() })
+    }
+    return builder.build()
+  }
+
+  private fun closeClient(target: OkHttpClient) {
+    try { target.dispatcher.cancelAll() } catch (_: Exception) { }
+    try { target.connectionPool.evictAll() } catch (_: Exception) { }
+    try { target.dispatcher.executorService.shutdownNow() } catch (_: Exception) { }
   }
 
   private fun restartForNetworkChange() {
@@ -373,6 +406,11 @@ class WanRelayTransport(
         httpStatus = httpStatus,
         closeCode = closeCode,
         errorCode = errorCode,
+        networkBinding = if (activeNetwork != null && clientNetworkKey == activeNetwork?.toString()) {
+          WanNetworkBinding.ACTIVE_NETWORK
+        } else {
+          WanNetworkBinding.PROCESS_DEFAULT
+        },
       ),
     )
   }
@@ -396,18 +434,6 @@ class WanRelayTransport(
     )
     onFailure(detail)
     close()
-  }
-
-  private fun safeErrorClass(error: Throwable): String = error.javaClass.simpleName
-    .takeIf { it.matches(Regex("[A-Za-z][A-Za-z0-9_]{0,63}")) }
-    ?: "NetworkError"
-
-  private fun safeErrorDetail(error: Throwable, httpStatus: Int?): String = when (error) {
-    is UnknownHostException -> "DNS sunucu adresini çözemedi"
-    is SSLException -> "TLS el sıkışması başarısız"
-    is SocketTimeoutException -> "WSS bağlantı zaman aşımı"
-    is ConnectException -> "WSS sunucusuna bağlantı kurulamadı"
-    else -> if (httpStatus != null) "WSS bağlantısı başarısız (HTTP $httpStatus)" else "WSS bağlantısı başarısız (${safeErrorClass(error)})"
   }
 
   private fun safeServerErrorCode(value: String): String =
@@ -434,9 +460,7 @@ class WanRelayTransport(
         joined = false
         peerIds.clear()
         try { socket?.close(1000, "session closed") } catch (_: Exception) { }
-        try { client.dispatcher.cancelAll() } catch (_: Exception) { }
-        try { client.connectionPool.evictAll() } catch (_: Exception) { }
-        try { client.dispatcher.executorService.shutdownNow() } catch (_: Exception) { }
+        closeClient(client)
         executor.shutdown()
       }
     } catch (_: Exception) {

@@ -237,8 +237,10 @@ function SettingsForm({ radio }: { radio: ReturnType<typeof useRadio> }) {
               <DiagnosticRow label="Radyo yolu" value={radioLinkLabel} />
               {networkMode !== "LAN" ? <>
                 <DiagnosticRow label="WAN aşaması" value={connectionStatus?.phase ?? "—"} />
+                <DiagnosticRow label="WSS soket ağı" value={connectionStatus?.networkBinding === "ACTIVE_NETWORK" ? "Android aktif ağına sabitli" : connectionStatus?.networkBinding === "PROCESS_DEFAULT" ? "Sistem varsayılan ağı" : "Bilinmiyor"} />
                 <DiagnosticRow label="Relay / doğrulanmış eş" value={`${connectionStatus?.relayPeerCount ?? 0} / ${stations.length}`} />
                 <DiagnosticRow label="HTTP / close / hata kodu" value={[connectionStatus?.httpStatus, connectionStatus?.closeCode, connectionStatus?.errorCode].filter((value) => value != null).join(" / ") || "—"} />
+                <DiagnosticRow label="WSS hata sınıfı" value={connectionStatus?.errorClass ?? "—"} />
               </> : null}
               <DiagnosticRow label="Ölçümlü bağlantı" value={wifiStatus?.metered ? "Evet · mobil veri ücreti olabilir" : wifiStatus ? "Hayır / ölçümlü değil" : "Bilinmiyor"} />
               <DiagnosticRow label="Data Saver" value={dataSaverLabel} />

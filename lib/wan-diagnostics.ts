@@ -1,5 +1,5 @@
 import type { NetworkMode } from "./network-mode";
-import type { WanConnectionPhase, WifiStatus } from "../modules/vox-radio/src/VoxRadio.types";
+import type { WanConnectionPhase, WanNetworkBinding, WifiStatus } from "../modules/vox-radio/src/VoxRadio.types";
 
 export type WanDiagnosticsInput = {
   timestampUtc: string;
@@ -7,6 +7,8 @@ export type WanDiagnosticsInput = {
   mode: NetworkMode;
   networkType: WifiStatus["networkType"];
   phase: WanConnectionPhase | null;
+  errorClass: string | null;
+  networkBinding: WanNetworkBinding | null;
   httpStatus: number | null;
   closeCode: number | null;
   errorCode: string | null;
@@ -25,6 +27,8 @@ export type SafeWanDiagnostics = {
   mode: NetworkMode;
   networkType: WifiStatus["networkType"];
   phase: WanConnectionPhase | null;
+  errorClass: string | null;
+  networkBinding: WanNetworkBinding | null;
   httpStatus: number | null;
   closeCode: number | null;
   errorCode: string | null;
@@ -39,6 +43,8 @@ const PHASES = new Set<WanConnectionPhase>([
   "PREPARING", "CONNECTING", "JOINING", "WAITING_FOR_PEER", "VERIFYING_PEER", "RETRYING", "READY", "ERROR",
 ]);
 const NETWORK_TYPES = new Set<WifiStatus["networkType"]>(["WIFI", "MOBILE", "VPN", "ETHERNET", "OTHER", "NONE", "UNKNOWN"]);
+const ERROR_CLASSES = new Set(["UnknownHostException", "SSLPeerUnverifiedException", "SSLException", "SocketTimeoutException", "ConnectException", "SocketException", "IOException", "WebSocketClosed", "NetworkError"]);
+const NETWORK_BINDINGS = new Set<WanNetworkBinding>(["ACTIVE_NETWORK", "PROCESS_DEFAULT", "UNKNOWN"]);
 
 function safeInteger(value: number | null, minimum: number, maximum: number): number | null {
   return value != null && Number.isInteger(value) && value >= minimum && value <= maximum ? value : null;
@@ -59,6 +65,8 @@ export function buildWanDiagnostics(input: WanDiagnosticsInput): SafeWanDiagnost
   try { timestampUtc = new Date(input.timestampUtc).toISOString(); } catch { /* Keep a safe sentinel. */ }
   const appVersion = /^[A-Za-z0-9.+_-]{1,32}$/.test(input.appVersion) ? input.appVersion : "unknown";
   const phase = input.phase && PHASES.has(input.phase) ? input.phase : null;
+  const errorClass = input.errorClass && ERROR_CLASSES.has(input.errorClass) ? input.errorClass : null;
+  const networkBinding = input.networkBinding && NETWORK_BINDINGS.has(input.networkBinding) ? input.networkBinding : null;
   const errorCode = input.errorCode && /^[A-Za-z0-9_-]{1,40}$/.test(input.errorCode)
     ? input.errorCode.toUpperCase().replace(/-/g, "_")
     : null;
@@ -76,6 +84,8 @@ export function buildWanDiagnostics(input: WanDiagnosticsInput): SafeWanDiagnost
     mode: input.mode,
     networkType: NETWORK_TYPES.has(input.networkType) ? input.networkType : "UNKNOWN",
     phase,
+    errorClass,
+    networkBinding,
     httpStatus: safeInteger(input.httpStatus, 100, 599),
     closeCode: safeInteger(input.closeCode, 1000, 4999),
     errorCode,

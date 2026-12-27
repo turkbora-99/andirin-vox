@@ -8,6 +8,8 @@ const validInput: WanDiagnosticsInput = {
   mode: "WAN",
   networkType: "MOBILE",
   phase: "RETRYING",
+  errorClass: "SocketException",
+  networkBinding: "ACTIVE_NETWORK",
   httpStatus: 503,
   closeCode: 1006,
   errorCode: "network-changed",
@@ -35,6 +37,8 @@ describe("WAN diagnostics allowlist", () => {
       mode: "WAN",
       networkType: "MOBILE",
       phase: "RETRYING",
+      errorClass: "SocketException",
+      networkBinding: "ACTIVE_NETWORK",
       httpStatus: 503,
       closeCode: 1006,
       errorCode: "NETWORK_CHANGED",
@@ -48,7 +52,7 @@ describe("WAN diagnostics allowlist", () => {
     expect(serialized).not.toContain("must-not-leak");
     expect(serialized).not.toContain("token=");
     expect(Object.keys(diagnostics).sort()).toEqual([
-      "apiOrigin", "appVersion", "closeCode", "errorCode", "httpStatus", "mode", "networkType", "phase", "relayPeerCount", "retryAttempt", "scope", "timestampUtc", "verifiedPeerCount",
+      "apiOrigin", "appVersion", "closeCode", "errorClass", "errorCode", "httpStatus", "mode", "networkBinding", "networkType", "phase", "relayPeerCount", "retryAttempt", "scope", "timestampUtc", "verifiedPeerCount",
     ]);
   });
 
@@ -61,6 +65,8 @@ describe("WAN diagnostics allowlist", () => {
       channel: 9,
       httpStatus: 999,
       closeCode: 42,
+      errorClass: "SocketException host=secret",
+      networkBinding: "must-not-leak" as never,
       errorCode: "roomProof=secret",
       retryAttempt: -1,
       relayPeerCount: 100,
@@ -70,6 +76,8 @@ describe("WAN diagnostics allowlist", () => {
     expect(diagnostics.scope).toBe("unavailable");
     expect(diagnostics.httpStatus).toBeNull();
     expect(diagnostics.closeCode).toBeNull();
+    expect(diagnostics.errorClass).toBeNull();
+    expect(diagnostics.networkBinding).toBeNull();
     expect(diagnostics.errorCode).toBeNull();
     expect(diagnostics.retryAttempt).toBeNull();
     expect(diagnostics.relayPeerCount).toBeNull();

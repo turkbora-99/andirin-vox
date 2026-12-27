@@ -73,6 +73,10 @@ Her istasyon iki saniyede bir HEARTBEAT yoklaması yollar. Eş yanıtından RTT 
 
 Harita OpenTopoMap raster karolarını çevrimiçi yükler. Varsayılan merkez Andırın'dır (37.57639, 36.35056). Canlı pinler yalnız aktif HMAC doğrulanmış peer'lerin son 15 saniyede alınmış konumlarını render eder. Canlı konum geçici telemetri olup mesaj/unread akışına girmez. Karolar çevrimdışı indirilmez ve çevrimdışı harita garantisi yoktur.
 
+## WAN aktif ağ bağlama ve hata sınıflandırma
+
+Android WAN WebSocket istemcisi `ConnectivityManager.activeNetwork` ile bildirilen aktif `Network.socketFactory` ve o ağa özgü DNS çözümlemesini kullanır. Kayıt sonrası aynı ağı bildiren ilk callback bağlantı geçişi sayılmaz; gerçek ağ değişiminde eski socket/client kapatılır ve yeni ağ için istemci oluşturulur. Durum paneli istemcinin aktif Android ağına sabitli mi yoksa sistem varsayılanında mı olduğunu gösterir. Socket/DNS/TLS/route/refused/reset/timeout nedenleri yalnız sabit `errorCode`, `errorClass` ve güvenli kısa metinle gösterilir; ham exception mesajı, URL, IP ya da header tanılamaya/loga aktarılmaz. `ACTIVE_NETWORK` binding yalnız Android ağ nesnesine yönlendirmeyi kanıtlar, mobil operatörün endpoint erişimini değil.
+
 ## Doğrulama ve sınırlar
 
 TypeScript kontrolü, Vitest, lint, Expo bağımlılık denetimi ve local server WebSocket relay testleri çalıştırılabilir. Bu görevde ayrıca yayımlı domain WSS el sıkışması ve geçici test odasında binary relay capability yanıtı gözlenebilir. Bunlar Android SDK/Gradle/adb, APK, mobil operatör, Wi‑Fi→mobil geçişi veya fiziksel PTT ölçümü yerine geçmez. Aynı Wi‑Fi, Wi‑Fi+mobil, iki ayrı mobil ağ, geçiş/kesinti, mesaj/konum/presence ve gerçek native Opus PTT sahada ayrıca test edilmelidir. Yayındaki backend'e kod değişikliği yapmak ayrı bir yayın eylemidir; onay olmadan yapılmaz.

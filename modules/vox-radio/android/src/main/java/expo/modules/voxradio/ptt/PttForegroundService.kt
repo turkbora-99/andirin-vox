@@ -1274,6 +1274,7 @@ class PttForegroundService : Service() {
       "verifiedPeerCount" to stations.size,
       "retryAttempt" to wanStatus?.retryAttempt,
       "errorClass" to wanStatus?.errorClass,
+      "networkBinding" to wanStatus?.networkBinding?.name,
       "httpStatus" to wanStatus?.httpStatus,
       "closeCode" to wanStatus?.closeCode,
       "errorCode" to (errorCode ?: wanStatus?.errorCode),

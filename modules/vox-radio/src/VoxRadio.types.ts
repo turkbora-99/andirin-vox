@@ -14,6 +14,7 @@ export type LocalHotspot = { active: boolean; ssid?: string | null; passphrase?:
 export type VoxRadioTransportCapabilities = { wanRelay: boolean; webRtc?: boolean };
 
 export type WanConnectionPhase = "PREPARING" | "CONNECTING" | "JOINING" | "WAITING_FOR_PEER" | "VERIFYING_PEER" | "RETRYING" | "READY" | "ERROR";
+export type WanNetworkBinding = "ACTIVE_NETWORK" | "PROCESS_DEFAULT" | "UNKNOWN";
 
 export type VoxRadioStatus = {
   state: "IDLE" | "TRANSMITTING" | "RECEIVING" | "CHANNEL_BUSY" | "CONNECTING" | "ERROR" | "WARNING";
@@ -28,6 +29,7 @@ export type VoxRadioStatus = {
   verifiedPeerCount?: number | null;
   retryAttempt?: number | null;
   errorClass?: string | null;
+  networkBinding?: WanNetworkBinding | null;
   httpStatus?: number | null;
   closeCode?: number | null;
   errorCode?: string | null;

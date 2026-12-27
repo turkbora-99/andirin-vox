@@ -500,6 +500,8 @@ export function RadioProvider({ children }: PropsWithChildren) {
       mode: settings.networkMode,
       networkType: wifiStatus?.networkType ?? "UNKNOWN",
       phase: connectionStatus?.phase ?? null,
+      errorClass: connectionStatus?.errorClass ?? null,
+      networkBinding: connectionStatus?.networkBinding ?? null,
       httpStatus: connectionStatus?.httpStatus ?? null,
       closeCode: connectionStatus?.closeCode ?? null,
       errorCode: connectionStatus?.errorCode ?? null,
