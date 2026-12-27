@@ -9,13 +9,15 @@ export type ApiRuntimeTarget = {
 };
 
 /**
- * Mobile release builds must not bake in a short-lived Session Preview host.
- * Expo Go/development and Web Preview continue to use their current session URL.
+ * Native app builds must not depend on an optional build-time API URL or bake in a short-lived
+ * Session Preview host. Expo Go/dev clients and Web Preview continue to use their session URL.
  */
 export function resolveApiBaseUrl(target: ApiRuntimeTarget): string {
   const configured = target.configuredApiBaseUrl.trim().replace(/\/$/, "");
 
-  if (target.platform !== "web" && target.executionEnvironment === "standalone") {
+  // Expo Constants reports "bare" for prebuilt/custom native apps (including this APK),
+  // not only "standalone". Only the Expo Go/dev-client host should keep its session endpoint.
+  if (target.platform !== "web" && target.executionEnvironment !== "storeClient") {
     if (!configured) return RELEASE_API_BASE_URL;
     try {
       const host = new URL(configured).hostname;

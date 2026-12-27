@@ -19,6 +19,22 @@ describe("native API endpoint selection", () => {
     })).toBe(RELEASE_API_BASE_URL);
   });
 
+  it("uses the stable published backend for bare prebuilt Android apps without build-time URL config", () => {
+    expect(resolveApiBaseUrl({
+      platform: "android",
+      executionEnvironment: "bare",
+      configuredApiBaseUrl: "",
+    })).toBe(RELEASE_API_BASE_URL);
+  });
+
+  it("replaces a stale Session Preview host in a bare native app", () => {
+    expect(resolveApiBaseUrl({
+      platform: "android",
+      executionEnvironment: "bare",
+      configuredApiBaseUrl: "https://3000-old-session.region.manus.computer",
+    })).toBe(RELEASE_API_BASE_URL);
+  });
+
   it("preserves an explicitly configured non-preview backend in standalone builds", () => {
     expect(resolveApiBaseUrl({
       platform: "android",

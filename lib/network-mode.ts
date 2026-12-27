@@ -30,6 +30,11 @@ export function normalizeNetworkMode(value: unknown): NetworkMode {
   return isNetworkMode(value) ? value : "WAN";
 }
 
+/** Older releases persisted Wi-Fi settings without a mode field, so preserve their LAN behavior. */
+export function normalizePersistedNetworkMode(value: unknown): NetworkMode {
+  return value == null ? "LAN" : normalizeNetworkMode(value);
+}
+
 export function requiresWanRelay(mode: NetworkMode): boolean {
   return mode === "WAN" || mode === "HYBRID";
 }

@@ -11,7 +11,7 @@ import { getApiBaseUrl } from "@/constants/oauth";
 import { getNativeRadio } from "@/lib/vox-radio";
 import { retainActiveLiveLocations, retainFreshActiveLiveLocations, type LivePeerLocation } from "@/lib/live-location";
 import { hasValidCommonKey, MIN_COMMON_KEY_BYTES } from "@/lib/radio-key";
-import { hasAvailableWanRelayTransport, normalizeNetworkMode, requiresEncryption, requiresWanRelay, requiresWanRelayAvailability, type NetworkMode } from "@/lib/network-mode";
+import { hasAvailableWanRelayTransport, normalizePersistedNetworkMode, normalizeNetworkMode, requiresEncryption, requiresWanRelay, requiresWanRelayAvailability, type NetworkMode } from "@/lib/network-mode";
 import { PttStateMachine, type PttState } from "@/src/ptt/state-machine";
 import type { VoxRadioLocation, VoxRadioMessage, WifiStatus } from "@/modules/vox-radio/src/VoxRadio.types";
 
@@ -137,7 +137,7 @@ export function RadioProvider({ children }: PropsWithChildren) {
         const raw = await AsyncStorage.getItem(PREFS_KEY);
         if (raw && mounted) {
           const saved = JSON.parse(raw) as Partial<RadioSettings>;
-          const networkMode = normalizeNetworkMode(saved.networkMode);
+          const networkMode = normalizePersistedNetworkMode(saved.networkMode);
           setSettings({ ...DEFAULTS, ...saved, port: Number(saved.port ?? DEFAULT_PORT), channel: Number(saved.channel ?? 1), networkMode, encryptionEnabled: requiresEncryption(networkMode) || saved.encryptionEnabled === true });
         }
       } catch {

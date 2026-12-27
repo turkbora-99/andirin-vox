@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import {
   hasAvailableWanRelayTransport,
   normalizeNetworkMode,
+  normalizePersistedNetworkMode,
   parseSharedChannelConfig,
   requiresEncryption,
   requiresWanRelayAvailability,
@@ -24,6 +25,13 @@ describe("radio network mode and shared config migration", () => {
     expect(normalizeNetworkMode("other")).toBe("WAN");
     expect(normalizeNetworkMode("LAN")).toBe("LAN");
     expect(normalizeNetworkMode("HYBRID")).toBe("HYBRID");
+  });
+
+  it("preserves legacy Wi-Fi behavior when a saved profile has no network mode", () => {
+    expect(normalizePersistedNetworkMode(undefined)).toBe("LAN");
+    expect(normalizePersistedNetworkMode(null)).toBe("LAN");
+    expect(normalizePersistedNetworkMode("WAN")).toBe("WAN");
+    expect(normalizePersistedNetworkMode("invalid")).toBe("WAN");
   });
 
   it("exports and imports version 2 with the network mode", () => {
