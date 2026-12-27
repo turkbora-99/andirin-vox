@@ -307,7 +307,9 @@ class WanRelayTransport(
       .followSslRedirects(false)
     if (network != null) {
       builder.socketFactory(network.socketFactory)
-      builder.dns(Dns { hostname -> network.getAllByName(hostname).toList() })
+      builder.dns(object : Dns {
+        override fun lookup(hostname: String): List<java.net.InetAddress> = network.getAllByName(hostname).toList()
+      })
     }
     return builder.build()
   }
