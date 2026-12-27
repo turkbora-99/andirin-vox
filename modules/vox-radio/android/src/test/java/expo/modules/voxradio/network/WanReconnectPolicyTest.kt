@@ -25,6 +25,14 @@ class WanReconnectPolicyTest {
   }
 
   @Test
+  fun `retries reset once with a direct socket only when bound to an active network`() {
+    assertTrue(shouldRetryWithDirectSocket(true, false, "CONNECTION_RESET"))
+    assertFalse(shouldRetryWithDirectSocket(false, false, "CONNECTION_RESET"))
+    assertFalse(shouldRetryWithDirectSocket(true, true, "CONNECTION_RESET"))
+    assertFalse(shouldRetryWithDirectSocket(true, false, "SOCKET_TIMEOUT"))
+  }
+
+  @Test
   fun `allocates a fresh relay peer id for each connection attempt`() {
     val ids = listOf(
       UUID.fromString("00000000-0000-0000-0000-000000000001"),

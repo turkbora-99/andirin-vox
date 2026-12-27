@@ -44,7 +44,7 @@ const PHASES = new Set<WanConnectionPhase>([
 ]);
 const NETWORK_TYPES = new Set<WifiStatus["networkType"]>(["WIFI", "MOBILE", "VPN", "ETHERNET", "OTHER", "NONE", "UNKNOWN"]);
 const ERROR_CLASSES = new Set(["UnknownHostException", "SSLPeerUnverifiedException", "SSLException", "SocketTimeoutException", "ConnectException", "SocketException", "IOException", "WebSocketClosed", "NetworkError"]);
-const NETWORK_BINDINGS = new Set<WanNetworkBinding>(["ACTIVE_NETWORK", "PROCESS_DEFAULT", "UNKNOWN"]);
+const NETWORK_BINDINGS = new Set<WanNetworkBinding>(["ACTIVE_NETWORK", "ACTIVE_NETWORK_DIRECT", "PROCESS_DEFAULT", "UNKNOWN"]);
 
 function safeInteger(value: number | null, minimum: number, maximum: number): number | null {
   return value != null && Number.isInteger(value) && value >= minimum && value <= maximum ? value : null;

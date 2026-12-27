@@ -9,6 +9,13 @@ internal fun shouldTriggerNetworkRestart(
   nextNetworkKey: String,
 ): Boolean = hasObservedDefaultNetwork && currentNetworkKey != nextNetworkKey
 
+/** A reset on a network-bound socket gets one direct/no-proxy retry before ordinary backoff. */
+internal fun shouldRetryWithDirectSocket(
+  isBoundToActiveNetwork: Boolean,
+  alreadyUsingDirectSocket: Boolean,
+  errorCode: String?,
+): Boolean = isBoundToActiveNetwork && !alreadyUsingDirectSocket && errorCode == "CONNECTION_RESET"
+
 internal class WanPeerIdGenerator(private val uuidFactory: () -> UUID = { UUID.randomUUID() }) {
   fun next(): String = uuidFactory().toString().replace("-", "").lowercase().take(32)
 }

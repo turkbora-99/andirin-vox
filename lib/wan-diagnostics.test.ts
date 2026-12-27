@@ -4,7 +4,7 @@ import { buildWanDiagnostics, type WanDiagnosticsInput } from "./wan-diagnostics
 
 const validInput: WanDiagnosticsInput = {
   timestampUtc: "2026-12-27T10:00:00.000Z",
-  appVersion: "1.0.10",
+  appVersion: "1.0.12",
   mode: "WAN",
   networkType: "MOBILE",
   phase: "RETRYING",
@@ -33,7 +33,7 @@ describe("WAN diagnostics allowlist", () => {
     const diagnostics = buildWanDiagnostics(inputWithSecrets);
     expect(diagnostics).toEqual({
       timestampUtc: "2026-12-27T10:00:00.000Z",
-      appVersion: "1.0.10",
+      appVersion: "1.0.12",
       mode: "WAN",
       networkType: "MOBILE",
       phase: "RETRYING",
@@ -54,6 +54,11 @@ describe("WAN diagnostics allowlist", () => {
     expect(Object.keys(diagnostics).sort()).toEqual([
       "apiOrigin", "appVersion", "closeCode", "errorClass", "errorCode", "httpStatus", "mode", "networkBinding", "networkType", "phase", "relayPeerCount", "retryAttempt", "scope", "timestampUtc", "verifiedPeerCount",
     ]);
+  });
+
+  it("allows the safe direct active-network binding label", () => {
+    const diagnostics = buildWanDiagnostics({ ...validInput, networkBinding: "ACTIVE_NETWORK_DIRECT" });
+    expect(diagnostics.networkBinding).toBe("ACTIVE_NETWORK_DIRECT");
   });
 
   it("replaces invalid scope, URL, error codes, and counters with safe values", () => {

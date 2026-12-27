@@ -4,6 +4,7 @@ import android.content.Context
 import android.net.ConnectivityManager
 import android.net.Network
 import android.os.Build
+import java.net.Proxy
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.ScheduledFuture
@@ -45,7 +46,8 @@ class WanRelayTransport(
   private val connectivityManager = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
   @Volatile private var activeNetwork: Network? = null
   @Volatile private var clientNetworkKey: String? = null
-  @Volatile private var client: OkHttpClient = buildClient(null)
+  @Volatile private var clientUsesDirectProxy = false
+  @Volatile private var client: OkHttpClient = buildClient(null, bypassProxy = false)
   private val executor: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor { task ->
     Thread(task, "andirinvox-wan-relay").apply { isDaemon = true }
   }
@@ -159,6 +161,7 @@ class WanRelayTransport(
           val status = response?.code
           if (webSocket !== socket || closed.get()) return@post
           val failure = classifyWanFailure(error, status)
+          val retryNetwork = activeNetwork
           if (status != null && status in 400..499 && status != 408 && status != 429) {
             val detail = when (status) {
               401, 403 -> "WAN rölesi erişimi reddedildi (HTTP $status)."
@@ -166,6 +169,21 @@ class WanRelayTransport(
               else -> "WAN signaling el sıkışması reddedildi (HTTP $status)."
             }
             fatal(detail, failure.errorClass, httpStatus = status, errorCode = failure.errorCode)
+          } else if (shouldRetryWithDirectSocket(
+              isBoundToActiveNetwork = retryNetwork?.toString() == clientNetworkKey,
+              alreadyUsingDirectSocket = clientUsesDirectProxy,
+              errorCode = failure.errorCode,
+            ) && retryNetwork != null) {
+            // A system proxy may belong to a different network than this Network.socketFactory.
+            // Retry once without implicit proxy selection, still pinned to this Android Network.
+            replaceClientForNetwork(retryNetwork, bypassProxy = true)
+            handleSocketFailure(
+              socket,
+              "WSS sıfırlandı; aktif ağda sistem proxy'siz doğrudan rota yeniden deneniyor",
+              failure.errorClass,
+              httpStatus = status,
+              errorCode = "DIRECT_ROUTE_RETRY",
+            )
           } else {
             handleSocketFailure(socket, failure.detail, failure.errorClass, httpStatus = status, errorCode = failure.errorCode)
           }
@@ -288,16 +306,18 @@ class WanRelayTransport(
     if (hasConnection) restartForNetworkChange()
   }
 
-  private fun replaceClientForNetwork(network: Network?) {
+  private fun replaceClientForNetwork(network: Network?, bypassProxy: Boolean = false) {
     val nextKey = network?.toString()
-    if (clientNetworkKey == nextKey) return
+    val nextDirectProxy = network != null && bypassProxy
+    if (clientNetworkKey == nextKey && clientUsesDirectProxy == nextDirectProxy) return
     val previous = client
-    client = buildClient(network)
+    client = buildClient(network, bypassProxy = nextDirectProxy)
     clientNetworkKey = nextKey
+    clientUsesDirectProxy = nextDirectProxy
     closeClient(previous)
   }
 
-  private fun buildClient(network: Network?): OkHttpClient {
+  private fun buildClient(network: Network?, bypassProxy: Boolean): OkHttpClient {
     val builder = OkHttpClient.Builder()
       .connectTimeout(12, TimeUnit.SECONDS)
       .readTimeout(0, TimeUnit.MILLISECONDS)
@@ -310,6 +330,7 @@ class WanRelayTransport(
       builder.dns(object : Dns {
         override fun lookup(hostname: String): List<java.net.InetAddress> = network.getAllByName(hostname).toList()
       })
+      if (bypassProxy) builder.proxy(Proxy.NO_PROXY)
     }
     return builder.build()
   }
@@ -409,7 +430,7 @@ class WanRelayTransport(
         closeCode = closeCode,
         errorCode = errorCode,
         networkBinding = if (activeNetwork != null && clientNetworkKey == activeNetwork?.toString()) {
-          WanNetworkBinding.ACTIVE_NETWORK
+          if (clientUsesDirectProxy) WanNetworkBinding.ACTIVE_NETWORK_DIRECT else WanNetworkBinding.ACTIVE_NETWORK
         } else {
           WanNetworkBinding.PROCESS_DEFAULT
         },

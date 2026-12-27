@@ -14,6 +14,7 @@ enum class WanConnectionPhase {
 
 enum class WanNetworkBinding {
   ACTIVE_NETWORK,
+  ACTIVE_NETWORK_DIRECT,
   PROCESS_DEFAULT,
 }
 
