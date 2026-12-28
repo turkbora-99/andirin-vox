@@ -4,6 +4,8 @@ import android.content.Context
 import android.net.ConnectivityManager
 import android.net.Network
 import android.os.Build
+import android.util.Base64
+import java.io.IOException
 import java.net.Proxy
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledExecutorService
@@ -11,9 +13,13 @@ import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.ThreadLocalRandom
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.Dns
+import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
@@ -48,6 +54,7 @@ class WanRelayTransport(
   @Volatile private var clientNetworkKey: String? = null
   @Volatile private var clientUsesDirectProxy = false
   @Volatile private var client: OkHttpClient = buildClient(null, bypassProxy = false)
+  private var httpClient: OkHttpClient? = null
   private val executor: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor { task ->
     Thread(task, "andirinvox-wan-relay").apply { isDaemon = true }
   }
@@ -65,6 +72,14 @@ class WanRelayTransport(
   @Volatile private var ready = false
   @Volatile private var joined = false
   private val peerIds = linkedSetOf<String>() // Accessed only on executor.
+  @Volatile private var httpsPollingActive = false
+  private var httpSessionGeneration = 0L
+  private var httpPeerId: String? = null
+  private var httpSessionToken: String? = null
+  private var pollCall: Call? = null
+  private val httpCalls = linkedSetOf<Call>()
+  private val pendingPackets = java.util.ArrayDeque<ByteArray>()
+  private var packetFlushTask: ScheduledFuture<*>? = null
   private var defaultNetworkKey: String? = null
   private var hasObservedDefaultNetwork = false
   private var reconnectAttempt = 0
@@ -102,10 +117,22 @@ class WanRelayTransport(
 
   override fun send(bytes: ByteArray) {
     require(bytes.size in 1..MAX_PACKET_BYTES) { "WAN radio packet must be 1..$MAX_PACKET_BYTES bytes" }
-    if (!isReady) throw java.io.IOException("WAN rölesi bağlı değil; paket gönderilmedi")
-    val socket = webSocket ?: throw java.io.IOException("WAN signaling soketi kullanılamıyor")
-    if (!socket.send(ByteString.of(*bytes.copyOf()))) {
-      throw java.io.IOException("WAN paketi signaling soketine alınmadı")
+    if (!isReady) throw IOException("WAN rölesi bağlı değil; paket gönderilmedi")
+    if (!httpsPollingActive) {
+      val socket = webSocket ?: throw IOException("WAN signaling soketi kullanılamıyor")
+      if (!socket.send(ByteString.of(*bytes.copyOf()))) throw IOException("WAN paketi signaling soketine alınmadı")
+      return
+    }
+    val packet = bytes.copyOf()
+    try {
+      executor.execute {
+        if (closed.get() || !httpsPollingActive || !isReady) return@execute
+        if (pendingPackets.size >= MAX_PENDING_HTTP_PACKETS) pendingPackets.removeFirst()
+        pendingPackets.addLast(packet)
+        if (pendingPackets.size >= MAX_HTTP_BATCH_PACKETS) flushPendingPackets() else schedulePacketFlush()
+      }
+    } catch (_: java.util.concurrent.RejectedExecutionException) {
+      throw IOException("WAN rölesi bağlı değil; paket gönderilmedi")
     }
   }
 
@@ -113,6 +140,10 @@ class WanRelayTransport(
     if (closed.get() || failed.get()) return
     reconnectTask?.cancel(false)
     reconnectTask = null
+    if (httpsPollingActive) {
+      startHttpSession()
+      return
+    }
     joined = false
     peerIds.clear()
     ready = false
@@ -162,6 +193,12 @@ class WanRelayTransport(
           if (webSocket !== socket || closed.get()) return@post
           val failure = classifyWanFailure(error, status)
           val retryNetwork = activeNetwork
+          val boundToActiveNetwork = retryNetwork?.toString() == clientNetworkKey
+          val directRetryEligible = shouldRetryDirectRouteBeforeHttpsPolling(
+            isBoundToActiveNetwork = boundToActiveNetwork,
+            alreadyUsingDirectSocket = clientUsesDirectProxy,
+            errorCode = failure.errorCode,
+          ) && retryNetwork != null
           if (status != null && status in 400..499 && status != 408 && status != 429) {
             val detail = when (status) {
               401, 403 -> "WAN rölesi erişimi reddedildi (HTTP $status)."
@@ -169,21 +206,23 @@ class WanRelayTransport(
               else -> "WAN signaling el sıkışması reddedildi (HTTP $status)."
             }
             fatal(detail, failure.errorClass, httpStatus = status, errorCode = failure.errorCode)
-          } else if (shouldRetryWithDirectSocket(
-              isBoundToActiveNetwork = retryNetwork?.toString() == clientNetworkKey,
-              alreadyUsingDirectSocket = clientUsesDirectProxy,
-              errorCode = failure.errorCode,
-            ) && retryNetwork != null) {
+          } else if (directRetryEligible) {
             // A system proxy may belong to a different network than this Network.socketFactory.
             // Retry once without implicit proxy selection, still pinned to this Android Network.
             replaceClientForNetwork(retryNetwork, bypassProxy = true)
             handleSocketFailure(
               socket,
-              "WSS sıfırlandı; aktif ağda sistem proxy'siz doğrudan rota yeniden deneniyor",
+              "WSS geçici socket hatası; aktif ağda sistem proxy'siz doğrudan rota yeniden deneniyor",
               failure.errorClass,
               httpStatus = status,
               errorCode = "DIRECT_ROUTE_RETRY",
             )
+          } else if (shouldFallbackToHttpsPolling(
+              errorCode = failure.errorCode,
+              directRetryEligible = directRetryEligible,
+              directRetryAlreadySelected = clientUsesDirectProxy,
+            )) {
+            enterHttpsPolling(socket, failure)
           } else {
             handleSocketFailure(socket, failure.detail, failure.errorClass, httpStatus = status, errorCode = failure.errorCode)
           }
@@ -203,6 +242,293 @@ class WanRelayTransport(
       }
     })
     webSocket = candidate
+  }
+
+  private fun enterHttpsPolling(socket: WebSocket, failure: WanFailureInfo) {
+    if (closed.get() || webSocket !== socket) return
+    webSocket = null
+    try { socket.cancel() } catch (_: Exception) { }
+    joined = false
+    ready = false
+    peerIds.clear()
+    pendingPackets.clear()
+    httpsPollingActive = true
+    publishStatus(
+      WanConnectionPhase.RETRYING,
+      "WSS ${failure.errorCode}; HTTPS polling fallback başlatılıyor",
+      errorClass = failure.errorClass,
+      errorCode = "HTTPS_POLLING_PENDING",
+    )
+    startHttpSession()
+  }
+
+  private fun startHttpSession() {
+    if (closed.get() || failed.get() || !httpsPollingActive) return
+    cancelHttpCalls()
+    closeHttpClient()
+    httpSessionGeneration += 1
+    val generation = httpSessionGeneration
+    val peerId = peerIdGenerator.next()
+    httpPeerId = peerId
+    httpSessionToken = null
+    pollCall = null
+    joined = false
+    ready = false
+    peerIds.clear()
+    pendingPackets.clear()
+    packetFlushTask?.cancel(false)
+    packetFlushTask = null
+    httpClient = buildClient(activeNetwork, bypassProxy = clientUsesDirectProxy, readTimeoutMillis = HTTP_READ_TIMEOUT_MS)
+    publishHttpStatus(WanConnectionPhase.JOINING, "HTTPS polling rölesine güvenli katılım gönderiliyor")
+    val join = JSONObject()
+      .put("type", "join")
+      .put("roomId", roomIdentity.roomId)
+      .put("peerId", peerId)
+      .put("roomProof", roomIdentity.roomProof)
+    enqueueHttpJson(join, token = null, generation = generation) { status, text ->
+      if (status == null) {
+        handleHttpSessionFailure("HTTPS polling katılım bağlantısı kesildi", "HttpsPollingError")
+      } else if (status !in 200..299) {
+        handleHttpStatusFailure("HTTPS polling oda katılımı başarısız", status)
+      } else {
+        try {
+          val message = JSONObject(text.orEmpty())
+          val token = message.optString("sessionToken")
+          if (message.optString("type") != "joined" || message.optString("roomId") != roomIdentity.roomId ||
+            message.optString("peerId") != peerId || message.optString("relayProtocol") != RELAY_PROTOCOL ||
+            message.optInt("maxPacketBytes", 0) != MAX_PACKET_BYTES || !token.matches(SESSION_TOKEN_PATTERN)) {
+            fatal("HTTPS polling sunucusunun katılım yanıtı geçersiz", "InvalidRelayJoin", errorCode = "INVALID_JOIN_RESPONSE")
+            return@enqueueHttpJson
+          }
+          val peers = readPeerIds(message.optJSONArray("peers"), peerId)
+          if (peers.size > MAX_REMOTE_PEERS) {
+            fatal("WAN odasında izin verilenden fazla eş var", "RoomPeerLimit", errorCode = "ROOM_FULL")
+            return@enqueueHttpJson
+          }
+          httpSessionToken = token
+          joined = true
+          peerIds.clear()
+          peerIds.addAll(peers)
+          reconnectAttempt = 0
+          publishHttpPeerStatus()
+          startLongPoll(generation)
+        } catch (_: Exception) {
+          fatal("HTTPS polling katılım yanıtı çözümlenemedi", "InvalidRelayJoin", errorCode = "INVALID_JOIN_RESPONSE")
+        }
+      }
+    }
+  }
+
+  private fun startLongPoll(generation: Long) {
+    if (closed.get() || !httpsPollingActive || generation != httpSessionGeneration || !joined || pollCall != null) return
+    val peerId = httpPeerId ?: return
+    val poll = JSONObject().put("type", "poll").put("roomId", roomIdentity.roomId).put("peerId", peerId)
+    enqueueHttpJson(poll, httpSessionToken, generation, isPoll = true) { status, text ->
+      if (status == null) {
+        handleHttpSessionFailure("HTTPS polling bağlantısı kesildi", "HttpsPollingError")
+      } else if (status !in 200..299) {
+        handleHttpStatusFailure("HTTPS polling isteği başarısız", status)
+      } else {
+        try {
+          val events = JSONObject(text.orEmpty()).optJSONArray("events") ?: JSONArray()
+          for (index in 0 until events.length()) processHttpEvent(events.optJSONObject(index) ?: continue)
+          if (!closed.get() && httpsPollingActive && joined && generation == httpSessionGeneration) startLongPoll(generation)
+        } catch (_: Exception) {
+          handleHttpSessionFailure("HTTPS polling yanıtı çözümlenemedi", "InvalidRelayPoll")
+        }
+      }
+    }
+  }
+
+  private fun processHttpEvent(event: JSONObject) {
+    if (!joined) return
+    val type = event.optString("type")
+    val eventRoomId = if (event.has("roomId")) event.optString("roomId") else null
+    if (!shouldProcessHttpsRelayEvent(type, eventRoomId, roomIdentity.roomId)) return
+    when (type) {
+      "peer-joined" -> {
+        val peerId = event.optString("peerId")
+        if (peerId.isBlank() || peerId == httpPeerId || peerId in peerIds) return
+        peerIds.add(peerId)
+        if (peerIds.size > MAX_REMOTE_PEERS) {
+          fatal("WAN odasında izin verilenden fazla eş var", "RoomPeerLimit", errorCode = "ROOM_FULL")
+          return
+        }
+        publishHttpPeerStatus()
+      }
+      "peer-left" -> {
+        peerIds.remove(event.optString("peerId"))
+        publishHttpPeerStatus()
+      }
+      "packet" -> {
+        val encoded = event.optString("data")
+        if (encoded.length > MAX_BASE64_PACKET_CHARS) return
+        val packet = try { Base64.decode(encoded, Base64.DEFAULT) } catch (_: IllegalArgumentException) { return }
+        if (packet.isNotEmpty() && packet.size <= MAX_PACKET_BYTES) onPacket(packet)
+      }
+    }
+  }
+
+  private fun schedulePacketFlush() {
+    if (packetFlushTask != null || pendingPackets.isEmpty()) return
+    packetFlushTask = executor.schedule({
+      packetFlushTask = null
+      flushPendingPackets()
+    }, HTTP_PACKET_BATCH_WINDOW_MS, TimeUnit.MILLISECONDS)
+  }
+
+  private fun flushPendingPackets() {
+    packetFlushTask?.cancel(false)
+    packetFlushTask = null
+    if (!httpsPollingActive || !joined || pendingPackets.isEmpty()) return
+    val peerId = httpPeerId ?: return
+    val packets = JSONArray()
+    repeat(minOf(MAX_HTTP_BATCH_PACKETS, pendingPackets.size)) {
+      packets.put(Base64.encodeToString(pendingPackets.removeFirst(), Base64.NO_WRAP))
+    }
+    val send = JSONObject()
+      .put("type", "send")
+      .put("roomId", roomIdentity.roomId)
+      .put("peerId", peerId)
+      .put("packets", packets)
+    enqueueHttpJson(send, httpSessionToken, httpSessionGeneration) { status, _ ->
+      if (status == null) handleHttpSessionFailure("HTTPS polling packet send failed", "HttpsPollingError")
+      else if (status !in 200..299) handleHttpStatusFailure("HTTPS polling packet send failed", status)
+      else if (pendingPackets.isNotEmpty()) flushPendingPackets()
+    }
+  }
+
+  private fun enqueueHttpJson(
+    payload: JSONObject,
+    token: String?,
+    generation: Long,
+    isPoll: Boolean = false,
+    onResult: (Int?, String?) -> Unit,
+  ) {
+    val currentClient = httpClient ?: run { onResult(null, null); return }
+    val requestBuilder = Request.Builder()
+      .url(relayHttpUrl())
+      .header("Cache-Control", "no-store")
+      .header("Pragma", "no-cache")
+      .post(payload.toString().toRequestBody(JSON_MEDIA_TYPE))
+    if (token != null) requestBuilder.header("Authorization", "Bearer $token")
+    val call = currentClient.newCall(requestBuilder.build())
+    httpCalls.add(call)
+    if (isPoll) pollCall = call
+    call.enqueue(object : Callback {
+      override fun onFailure(call: Call, error: IOException) {
+        post {
+          httpCalls.remove(call)
+          if (pollCall === call) pollCall = null
+          if (generation == httpSessionGeneration && httpsPollingActive) onResult(null, null)
+        }
+      }
+
+      override fun onResponse(call: Call, response: Response) {
+        val status = response.code
+        val body = try { response.body?.string().orEmpty() } catch (_: Exception) { "" }
+        response.close()
+        post {
+          httpCalls.remove(call)
+          if (pollCall === call) pollCall = null
+          if (generation == httpSessionGeneration && httpsPollingActive) onResult(status, body)
+        }
+      }
+    })
+  }
+
+  private fun handleHttpStatusFailure(detail: String, status: Int) {
+    if (status in 400..499 && status != 408 && status != 429) {
+      val safeDetail = when (status) {
+        401, 403 -> "HTTPS polling erişimi reddedildi (HTTP $status)"
+        404 -> "HTTPS polling uç noktası bulunamadı (HTTP 404)"
+        else -> "HTTPS polling isteği yapılandırma yanıtı verdi (HTTP $status)"
+      }
+      fatal(safeDetail, "HttpsPollingHttpError", httpStatus = status, errorCode = "HTTP_$status")
+    } else {
+      handleHttpSessionFailure("$detail (HTTP $status)", "HttpsPollingHttpError", status)
+    }
+  }
+
+  private fun handleHttpSessionFailure(detail: String, errorClass: String, status: Int? = null) {
+    if (closed.get() || failed.get() || !httpsPollingActive) return
+    joined = false
+    ready = false
+    peerIds.clear()
+    pendingPackets.clear()
+    packetFlushTask?.cancel(false)
+    packetFlushTask = null
+    httpSessionToken = null
+    httpPeerId = null
+    httpSessionGeneration += 1
+    cancelHttpCalls()
+    closeHttpClient()
+    scheduleReconnect(detail, errorClass, httpStatus = status, errorCode = "HTTPS_POLLING_ACTIVE")
+  }
+
+  private fun publishHttpPeerStatus() {
+    if (peerIds.isEmpty()) publishHttpStatus(WanConnectionPhase.WAITING_FOR_PEER, "HTTPS polling etkin; eş istasyonu bekleniyor")
+    else publishHttpStatus(WanConnectionPhase.VERIFYING_PEER, "HTTPS polling etkin; ${peerIds.size} eş için HMAC doğrulanmış heartbeat bekleniyor")
+  }
+
+  private fun publishHttpStatus(phase: WanConnectionPhase, detail: String) {
+    publishStatus(phase, detail, errorCode = "HTTPS_POLLING_ACTIVE")
+  }
+
+  private fun relayHttpUrl(): String = "${apiBase.trimEnd('/')}/api/wan-relay"
+
+  private fun cancelHttpCalls() {
+    httpCalls.toList().forEach { try { it.cancel() } catch (_: Exception) { } }
+    httpCalls.clear()
+    pollCall = null
+  }
+
+  private fun closeHttpClient() {
+    val old = httpClient
+    httpClient = null
+    if (old != null) closeClient(old)
+  }
+
+  private fun abandonHttpSession(bestEffortLeave: Boolean) {
+    val oldClient = httpClient
+    val token = httpSessionToken
+    val peerId = httpPeerId
+    httpSessionGeneration += 1
+    cancelHttpCalls()
+    packetFlushTask?.cancel(false)
+    packetFlushTask = null
+    pendingPackets.clear()
+    httpSessionToken = null
+    httpPeerId = null
+    joined = false
+    ready = false
+    peerIds.clear()
+    httpsPollingActive = false
+    httpClient = null
+    if (oldClient == null) return
+    if (!bestEffortLeave || token == null || peerId == null) {
+      closeClient(oldClient)
+      return
+    }
+    try {
+      val leave = JSONObject().put("type", "leave").put("roomId", roomIdentity.roomId).put("peerId", peerId)
+      val request = Request.Builder()
+        .url(relayHttpUrl())
+        .header("Cache-Control", "no-store")
+        .header("Pragma", "no-cache")
+        .header("Authorization", "Bearer $token")
+        .post(leave.toString().toRequestBody(JSON_MEDIA_TYPE))
+        .build()
+      oldClient.newCall(request).enqueue(object : Callback {
+        override fun onFailure(call: Call, error: IOException) { closeClient(oldClient) }
+        override fun onResponse(call: Call, response: Response) {
+          response.close()
+          closeClient(oldClient)
+        }
+      })
+    } catch (_: Exception) {
+      closeClient(oldClient)
+    }
   }
 
   private fun handleSignal(socket: WebSocket, text: String, connectionPeerId: String) {
@@ -287,20 +613,21 @@ class WanRelayTransport(
     val networkKey = network.toString()
     val restart = shouldTriggerNetworkRestart(hasObservedDefaultNetwork, defaultNetworkKey, networkKey)
     val routeChanged = clientNetworkKey != networkKey
+    val hadConnection = webSocket != null || reconnectTask != null || httpsPollingActive || httpClient != null
     defaultNetworkKey = networkKey
     activeNetwork = network
     hasObservedDefaultNetwork = true
     if (routeChanged) replaceClientForNetwork(network)
     // If the initial callback arrived after a socket was created, move that socket onto the
     // reported default network even though the callback itself is initialization, not a transition.
-    if (restart || (routeChanged && (webSocket != null || reconnectTask != null))) restartForNetworkChange()
+    if (restart || (routeChanged && hadConnection)) restartForNetworkChange()
   }
 
   private fun onDefaultNetworkLost(network: Network) {
     if (closed.get() || defaultNetworkKey != network.toString()) return
     defaultNetworkKey = null
     activeNetwork = null
-    val hasConnection = webSocket != null || reconnectTask != null
+    val hasConnection = webSocket != null || reconnectTask != null || httpsPollingActive || httpClient != null
     replaceClientForNetwork(null)
     // Let the process-default client retry while Android selects a replacement default network.
     if (hasConnection) restartForNetworkChange()
@@ -310,6 +637,7 @@ class WanRelayTransport(
     val nextKey = network?.toString()
     val nextDirectProxy = network != null && bypassProxy
     if (clientNetworkKey == nextKey && clientUsesDirectProxy == nextDirectProxy) return
+    if (httpsPollingActive) abandonHttpSession(bestEffortLeave = true)
     val previous = client
     client = buildClient(network, bypassProxy = nextDirectProxy)
     clientNetworkKey = nextKey
@@ -317,12 +645,12 @@ class WanRelayTransport(
     closeClient(previous)
   }
 
-  private fun buildClient(network: Network?, bypassProxy: Boolean): OkHttpClient {
+  private fun buildClient(network: Network?, bypassProxy: Boolean, readTimeoutMillis: Long = 0L): OkHttpClient {
     val builder = OkHttpClient.Builder()
       .connectTimeout(12, TimeUnit.SECONDS)
-      .readTimeout(0, TimeUnit.MILLISECONDS)
+      .readTimeout(readTimeoutMillis, TimeUnit.MILLISECONDS)
       .writeTimeout(12, TimeUnit.SECONDS)
-      .pingInterval(20, TimeUnit.SECONDS)
+      .pingInterval(if (readTimeoutMillis == 0L) 20 else 0, TimeUnit.SECONDS)
       .followRedirects(false)
       .followSslRedirects(false)
     if (network != null) {
@@ -343,6 +671,7 @@ class WanRelayTransport(
 
   private fun restartForNetworkChange() {
     if (closed.get() || failed.get()) return
+    abandonHttpSession(bestEffortLeave = true)
     reconnectTask?.cancel(false)
     reconnectTask = null
     reconnectAttempt = 0
@@ -478,6 +807,9 @@ class WanRelayTransport(
       executor.execute {
         reconnectTask?.cancel(true)
         reconnectTask = null
+        packetFlushTask?.cancel(true)
+        packetFlushTask = null
+        abandonHttpSession(bestEffortLeave = false)
         val socket = webSocket
         webSocket = null
         joined = false
@@ -488,6 +820,8 @@ class WanRelayTransport(
       }
     } catch (_: Exception) {
       try { webSocket?.cancel() } catch (_: Exception) { }
+      try { httpClient?.dispatcher?.cancelAll() } catch (_: Exception) { }
+      try { httpClient?.dispatcher?.executorService?.shutdownNow() } catch (_: Exception) { }
       try { client.dispatcher.executorService.shutdownNow() } catch (_: Exception) { }
       try { executor.shutdownNow() } catch (_: Exception) { }
     }
@@ -501,6 +835,13 @@ class WanRelayTransport(
     private const val INITIAL_RECONNECT_DELAY_MS = 1_000L
     private const val MAX_RECONNECT_DELAY_MS = 30_000L
     private const val MAX_STATUS_DETAIL_CHARS = 180
+    private const val HTTP_READ_TIMEOUT_MS = 17_000L
+    private const val HTTP_PACKET_BATCH_WINDOW_MS = 80L
+    private const val MAX_HTTP_BATCH_PACKETS = 8
+    private const val MAX_PENDING_HTTP_PACKETS = 32
+    private const val MAX_BASE64_PACKET_CHARS = 1_600
+    private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
+    private val SESSION_TOKEN_PATTERN = Regex("[0-9a-f]{64}")
 
     private fun websocketUrl(base: String): String {
       val uri = java.net.URI(base)

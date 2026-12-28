@@ -6,6 +6,7 @@ import { afterEach, expect, it } from "vitest";
 import WebSocket from "ws";
 import {
   attachWanSignaling,
+  registerWanRelayRoute,
   registerWanTurnCredentialsRoute,
   WanRoomRegistry,
 } from "../server/_core/wanSignaling";
@@ -57,7 +58,10 @@ function expectNoMessage(socket: WebSocket, milliseconds = 75): Promise<void> {
   });
 }
 
-function expectNoBinaryMessage(socket: WebSocket, milliseconds = 75): Promise<void> {
+function expectNoBinaryMessage(
+  socket: WebSocket,
+  milliseconds = 75,
+): Promise<void> {
   return new Promise((resolve, reject) => {
     const onMessage = (_data: WebSocket.RawData, isBinary: boolean) => {
       if (!isBinary) return;
@@ -73,7 +77,14 @@ function expectNoBinaryMessage(socket: WebSocket, milliseconds = 75): Promise<vo
   });
 }
 
-async function listen(options: { ttl?: number; configureTurn?: boolean; trustedProxyAddresses?: string[] } = {}) {
+async function listen(
+  options: {
+    ttl?: number;
+    configureTurn?: boolean;
+    trustedProxyAddresses?: string[];
+    now?: () => number;
+  } = {},
+) {
   const app = express();
   const server = createServer(app);
   const registry = new WanRoomRegistry();
@@ -85,9 +96,16 @@ async function listen(options: { ttl?: number; configureTurn?: boolean; trustedP
     turnUrls: configureTurn ? [TURN_URL] : [],
     turnTtlSeconds: options.ttl ?? 120,
   });
+  const closeRelayRoute = registerWanRelayRoute(app, registry, {
+    allowedOrigins: [ORIGIN],
+    trustedProxyAddresses: options.trustedProxyAddresses,
+    now: options.now,
+  });
+  server.once("close", closeRelayRoute);
   const cleanup = attachWanSignaling(server, registry, {
     allowedOrigins: [ORIGIN],
     trustedProxyAddresses: options.trustedProxyAddresses,
+    now: options.now,
   });
   server.once("close", cleanup);
   server.listen(0, "127.0.0.1");
@@ -157,9 +175,48 @@ async function turnRequest(
 ): Promise<Response> {
   return fetch(`${base}/api/wan/turn-credentials`, {
     method: "POST",
-    headers: { "content-type": "application/json", origin, ...(xRealIp ? { "x-real-ip": xRealIp } : {}) },
+    headers: {
+      "content-type": "application/json",
+      origin,
+      ...(xRealIp ? { "x-real-ip": xRealIp } : {}),
+    },
     body: JSON.stringify(body),
   });
+}
+
+async function relayRequest(
+  base: string,
+  body: Record<string, unknown>,
+  token?: string,
+  origin?: string,
+  signal?: AbortSignal,
+): Promise<Response> {
+  return fetch(`${base}/api/wan-relay`, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      ...(token ? { authorization: `Bearer ${token}` } : {}),
+      ...(origin ? { origin } : {}),
+    },
+    body: JSON.stringify(body),
+    signal,
+  });
+}
+
+async function httpJoin(
+  base: string,
+  roomId: string,
+  peerId: string,
+  roomProof = PROOF_A,
+  origin?: string,
+): Promise<{ response: Response; body: Record<string, unknown> }> {
+  const response = await relayRequest(
+    base,
+    { type: "join", roomId, peerId, roomProof },
+    undefined,
+    origin,
+  );
+  return { response, body: (await response.json()) as Record<string, unknown> };
 }
 
 it("joins two peers with the same proof and relays SDP only within their room", async () => {
@@ -417,7 +474,12 @@ it("ignores forged forwarded IPs and separates rate limits only behind a trusted
   const body = { roomId: ROOM_A, roomProof: PROOF_A, peerId: "station-1" };
   const forgedStatuses: number[] = [];
   for (let i = 0; i < 31; i += 1) {
-    const result = await turnRequest(direct.base, body, ORIGIN, `198.51.100.${i + 1}`);
+    const result = await turnRequest(
+      direct.base,
+      body,
+      ORIGIN,
+      `198.51.100.${i + 1}`,
+    );
     forgedStatuses.push(result.status);
   }
   expect(forgedStatuses[30]).toBe(429);
@@ -444,4 +506,295 @@ it("caps signaling rooms at eight total peers", async () => {
     if (index < 8) expect(joined.type).toBe("joined");
     else expect(joined).toMatchObject({ type: "error", error: "room_full" });
   }
+});
+
+it("relays byte-identical packets both ways between WSS and HTTP and shares peer events", async () => {
+  const endpoint = await listen();
+  activeServers.push(endpoint.server);
+  const httpPeer = await httpJoin(endpoint.base, ROOM_A, "http-peer");
+  expect(httpPeer.response.status).toBe(200);
+  expect(httpPeer.response.headers.get("cache-control")).toBe("no-store");
+  expect(httpPeer.body).toMatchObject({
+    type: "joined",
+    peers: [],
+    relayProtocol: "andirinvox-radio-packet-v1",
+    maxPacketBytes: 1200,
+  });
+  const token = httpPeer.body.sessionToken as string;
+  expect(token).toMatch(/^[0-9a-f]{64}$/);
+
+  const socket = await openSocket(endpoint.ws);
+  expect(await sendJoin(socket, ROOM_A, "ws-peer")).toMatchObject({
+    type: "joined",
+    peers: ["http-peer"],
+  });
+  const joinedNotice = await relayRequest(
+    endpoint.base,
+    { type: "poll", roomId: ROOM_A, peerId: "http-peer" },
+    token,
+  );
+  expect(await joinedNotice.json()).toEqual({
+    events: [{ type: "peer-joined", roomId: ROOM_A, peerId: "ws-peer" }],
+  });
+
+  const packetFromWs = Buffer.from(
+    Array.from({ length: 1200 }, (_, i) => (i * 17) % 256),
+  );
+  const pendingPacket = relayRequest(
+    endpoint.base,
+    { type: "poll", roomId: ROOM_A, peerId: "http-peer" },
+    token,
+  );
+  socket.send(packetFromWs, { binary: true });
+  const wsDelivery = await pendingPacket;
+  expect(wsDelivery.headers.get("cache-control")).toBe("no-store");
+  expect(await wsDelivery.json()).toEqual({
+    events: [{ type: "packet", data: packetFromWs.toString("base64") }],
+  });
+
+  const packetFromHttp = Buffer.from([0, 255, 17, 128, 42]);
+  const wsPacket = makeBinaryMessage(socket);
+  const sent = await relayRequest(
+    endpoint.base,
+    {
+      type: "send",
+      roomId: ROOM_A,
+      peerId: "http-peer",
+      packets: [packetFromHttp.toString("base64")],
+    },
+    token,
+  );
+  expect(sent.status).toBe(200);
+  expect(sent.headers.get("cache-control")).toBe("no-store");
+  expect(await wsPacket).toEqual(packetFromHttp);
+});
+
+it("shares room proof and token validation, isolates rooms, and enforces Origin only when present", async () => {
+  const endpoint = await listen();
+  activeServers.push(endpoint.server);
+  const first = await httpJoin(endpoint.base, ROOM_A, "http-a");
+  expect(first.response.status).toBe(200);
+  const token = first.body.sessionToken as string;
+  expect(
+    (await httpJoin(endpoint.base, ROOM_A, "wrong-proof", PROOF_WRONG)).response
+      .status,
+  ).toBe(403);
+  expect(
+    (
+      await relayRequest(
+        endpoint.base,
+        { type: "poll", roomId: ROOM_A, peerId: "http-a" },
+        "0".repeat(64),
+      )
+    ).status,
+  ).toBe(401);
+  expect(
+    (
+      await httpJoin(
+        endpoint.base,
+        ROOM_A,
+        "origin-denied",
+        PROOF_A,
+        "https://attacker.example",
+      )
+    ).response.status,
+  ).toBe(403);
+  const otherRoom = await httpJoin(endpoint.base, ROOM_B, "http-b");
+  expect(otherRoom.response.status).toBe(200);
+
+  const unrelatedPollController = new AbortController();
+  const unrelatedPoll = relayRequest(
+    endpoint.base,
+    { type: "poll", roomId: ROOM_B, peerId: "http-b" },
+    otherRoom.body.sessionToken as string,
+    undefined,
+    unrelatedPollController.signal,
+  );
+  await new Promise((resolve) => setTimeout(resolve, 40));
+  const overlappingPoll = await relayRequest(
+    endpoint.base,
+    { type: "poll", roomId: ROOM_B, peerId: "http-b" },
+    otherRoom.body.sessionToken as string,
+  );
+  expect(overlappingPoll.status).toBe(409);
+  expect(overlappingPoll.headers.get("cache-control")).toBe("no-store");
+  const send = await relayRequest(
+    endpoint.base,
+    {
+      type: "send",
+      roomId: ROOM_A,
+      peerId: "http-a",
+      packets: [Buffer.from([1, 2, 3]).toString("base64")],
+    },
+    token,
+  );
+  expect(send.status).toBe(200);
+  unrelatedPollController.abort();
+  await expect(unrelatedPoll).rejects.toBeDefined();
+  const peerInOtherRoom = await openSocket(endpoint.ws);
+  expect((await sendJoin(peerInOtherRoom, ROOM_B, "ws-b")).type).toBe("joined");
+  const resumedPoll = await relayRequest(
+    endpoint.base,
+    { type: "poll", roomId: ROOM_B, peerId: "http-b" },
+    otherRoom.body.sessionToken as string,
+  );
+  expect(await resumedPoll.json()).toEqual({
+    events: [{ type: "peer-joined", roomId: ROOM_B, peerId: "ws-b" }],
+  });
+  const stillActive = await relayRequest(
+    endpoint.base,
+    {
+      type: "send",
+      roomId: ROOM_A,
+      peerId: "http-a",
+      packets: [Buffer.from([4]).toString("base64")],
+    },
+    token,
+  );
+  expect(stillActive.status).toBe(200);
+});
+
+it("rejects invalid and oversized HTTP packet batches and route bodies", async () => {
+  const endpoint = await listen();
+  activeServers.push(endpoint.server);
+  const joined = await httpJoin(endpoint.base, ROOM_A, "http-peer");
+  const token = joined.body.sessionToken as string;
+  const send = (packets: unknown[]) =>
+    relayRequest(
+      endpoint.base,
+      { type: "send", roomId: ROOM_A, peerId: "http-peer", packets },
+      token,
+    );
+  expect((await send(["%%%"])).status).toBe(400);
+  expect((await send([Buffer.alloc(1201).toString("base64")])).status).toBe(
+    400,
+  );
+  expect(
+    (
+      await send(
+        Array.from({ length: 9 }, () => Buffer.from([1]).toString("base64")),
+      )
+    ).status,
+  ).toBe(400);
+  expect(
+    (
+      await relayRequest(
+        endpoint.base,
+        { type: "poll", roomId: ROOM_A, peerId: "http-peer", extra: true },
+        token,
+      )
+    ).status,
+  ).toBe(400);
+  const oversized = await fetch(`${endpoint.base}/api/wan-relay`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      type: "join",
+      roomId: ROOM_A,
+      peerId: "huge",
+      roomProof: PROOF_A,
+      extra: "x".repeat(40_000),
+    }),
+  });
+  expect(oversized.status).toBe(413);
+  expect(oversized.headers.get("cache-control")).toBe("no-store");
+});
+
+it("caps mixed-transport room membership at eight peers", async () => {
+  const endpoint = await listen();
+  activeServers.push(endpoint.server);
+  for (let index = 0; index < 4; index += 1) {
+    const result = await httpJoin(endpoint.base, ROOM_A, `http-${index}`);
+    expect(result.response.status).toBe(200);
+  }
+  const sockets: WebSocket[] = [];
+  for (let index = 0; index < 4; index += 1) {
+    const socket = await openSocket(endpoint.ws);
+    sockets.push(socket);
+    expect((await sendJoin(socket, ROOM_A, `ws-${index}`)).type).toBe("joined");
+  }
+  const full = await httpJoin(endpoint.base, ROOM_A, "ninth-peer");
+  expect(full.response.status).toBe(409);
+  expect(full.body).toMatchObject({ error: "room_full" });
+});
+
+it("clears session membership on leave and expiry and removes slow HTTP queues", async () => {
+  let clock = 1_000_000;
+  const endpoint = await listen({ now: () => clock });
+  activeServers.push(endpoint.server);
+  const watcher = await openSocket(endpoint.ws);
+  expect((await sendJoin(watcher, ROOM_A, "watcher")).type).toBe("joined");
+
+  const leaveJoin = await httpJoin(endpoint.base, ROOM_A, "leaver");
+  const leaveToken = leaveJoin.body.sessionToken as string;
+  expect(await makeMessage(watcher)).toMatchObject({
+    type: "peer-joined",
+    peerId: "leaver",
+  });
+  const leftNotice = makeMessage(watcher);
+  const leave = await relayRequest(
+    endpoint.base,
+    { type: "leave", roomId: ROOM_A, peerId: "leaver" },
+    leaveToken,
+  );
+  expect(leave.status).toBe(200);
+  expect(leave.headers.get("cache-control")).toBe("no-store");
+  expect(await leftNotice).toMatchObject({
+    type: "peer-left",
+    peerId: "leaver",
+  });
+  expect(
+    (
+      await relayRequest(
+        endpoint.base,
+        { type: "poll", roomId: ROOM_A, peerId: "leaver" },
+        leaveToken,
+      )
+    ).status,
+  ).toBe(401);
+
+  const expiring = await httpJoin(endpoint.base, ROOM_A, "expiring");
+  expect(await makeMessage(watcher)).toMatchObject({
+    type: "peer-joined",
+    peerId: "expiring",
+  });
+  const expiryNotice = makeMessage(watcher);
+  clock += 46_000;
+  const expired = await relayRequest(
+    endpoint.base,
+    { type: "poll", roomId: ROOM_A, peerId: "expiring" },
+    expiring.body.sessionToken as string,
+  );
+  expect(expired.status).toBe(401);
+  expect(await expiryNotice).toMatchObject({
+    type: "peer-left",
+    peerId: "expiring",
+  });
+
+  // Use a fresh clock window: the non-polling recipient's bounded queue overflows and
+  // is removed rather than retaining offline packets.
+  clock += 60_000;
+  const slowJoinedNotice = makeMessage(watcher);
+  const slow = await httpJoin(endpoint.base, ROOM_A, "slow");
+  const slowToken = slow.body.sessionToken as string;
+  expect(await slowJoinedNotice).toMatchObject({
+    type: "peer-joined",
+    peerId: "slow",
+  });
+  const slowLeft = makeMessage(watcher);
+  const payload = Buffer.alloc(1200, 9);
+  for (let index = 0; index < 112; index += 1)
+    watcher.send(payload, { binary: true });
+  expect(await slowLeft).toMatchObject({ type: "peer-left", peerId: "slow" });
+  expect(
+    (
+      await relayRequest(
+        endpoint.base,
+        { type: "poll", roomId: ROOM_A, peerId: "slow" },
+        slowToken,
+      )
+    ).status,
+  ).toBe(401);
+  const replacement = await httpJoin(endpoint.base, ROOM_A, "slow");
+  expect(replacement.response.status).toBe(200);
 });
